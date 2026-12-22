@@ -104,3 +104,18 @@ test('standalone imports cannot bypass an active immutable release', async () =>
 test('legacy audit import is allowed only before any release is active', async () => {
   await assert.doesNotReject(() => assertStandaloneImportAllowed({ query: async () => ({ rows: [] }) }));
 });
+test('batched inserts keep every row in order and stay below the parameter limit', async () => {
+  const statements = [];
+  const importer = new Aggregator({ db: { query: async (sql, values) => { statements.push({ sql, values }); return { rows: [] }; } } });
+  importer.videoCache.set('abcdefghijk', 7);
+  await importer.aggregatePedestrians(Array.from({ length: 1201 }, (_, index) => ({ link: 'abcdefghijk', track_id: index })));
+  const inserts = statements.filter(({ sql }) => sql.startsWith('INSERT'));
+  assert.equal(inserts.length, 3);
+  const tracks = inserts.flatMap(({ sql, values }) => {
+    const columns = sql.match(/\((.*?)\)/)[1].split(', ');
+    assert.ok(values.length <= 65535);
+    assert.equal(sql.match(/\$\d+/g).length, values.length);
+    return values.filter((_, index) => index % columns.length === columns.indexOf('track_id'));
+  });
+  assert.deepEqual(tracks, Array.from({ length: 1201 }, (_, index) => index));
+});
