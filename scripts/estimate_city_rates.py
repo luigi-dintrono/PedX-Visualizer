@@ -51,8 +51,8 @@ from pathlib import Path
 # NumPyro runs chains in parallel only if JAX is told about >1 host device BEFORE import.
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")
 
-import numpy as np  # noqa: E402
-import psycopg  # noqa: E402
+import numpy as np
+import psycopg
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -93,7 +93,7 @@ def database_url() -> str:
     for name in (".env.local", ".env"):
         f = ROOT / name
         if f.exists():
-            m = re.search(r'^DATABASE_URL\s*=\s*"?([^"\n]+?)"?\s*$', f.read_text(encoding="utf-8"), re.M)
+            m = re.search(r'^DATABASE_URL\s*=\s*"?([^"\n]+?)"?\s*$', f.read_text(encoding="utf-8"), re.MULTILINE)
             if m:
                 return m.group(1)
     sys.exit("DATABASE_URL is not set (checked env, .env.local, .env)")
@@ -307,7 +307,7 @@ def run_metric(conn, metric, column, args):
     if args.dry_run:
         return True
 
-    pct = lambda a, q: float(np.percentile(a, q))  # noqa: E731
+    pct = lambda a, q: float(np.percentile(a, q))
     run_row = dict(
         dataset_release_id=args.dataset_release_id,
         metric=metric, accepted=ok, eras=",".join(map(str, eras)),
