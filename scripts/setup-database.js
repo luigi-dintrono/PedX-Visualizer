@@ -1,11 +1,12 @@
 require('dotenv').config({ path: '.env.local' });
 const { Pool } = require('pg');
+const { databaseConfig } = require('./lib/db-config');
 const fs = require('fs');
 const path = require('path');
 
 async function setupDatabase() {
   const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
+    ...databaseConfig(),
     client_encoding: 'UTF8',
   });
 

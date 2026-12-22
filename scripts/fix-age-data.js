@@ -10,11 +10,11 @@
  */
 
 const { Pool } = require('pg');
+const { databaseConfig } = require('./lib/db-config');
 require('dotenv').config();
 
 const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
+    ...databaseConfig(),
     client_encoding: 'UTF8'
 });
 

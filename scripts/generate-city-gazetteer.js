@@ -16,6 +16,7 @@
 const fs = require('fs');
 const path = require('path');
 const { Pool } = require('pg');
+const { databaseConfig } = require('./lib/db-config');
 require('dotenv').config({ path: '.env.local' });
 if (!process.env.DATABASE_URL) require('dotenv').config();
 
@@ -48,8 +49,7 @@ async function main() {
     process.exit(1);
   }
   const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: (process.env.DATABASE_URL || '').includes('sslmode=require') ? { rejectUnauthorized: false } : false,
+    ...databaseConfig(),
     max: 2,
   });
 
