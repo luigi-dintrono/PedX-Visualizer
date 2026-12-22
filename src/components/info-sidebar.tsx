@@ -1710,7 +1710,7 @@ export function InfoSidebar() {
                       className="h-auto p-2 justify-start text-left w-full"
                       onClick={() => window.open(`https://www.youtube.com/watch?v=${video.link}`, '_blank')}
                     >
-                      <ExternalLink className="w-3 h-3 mr-2 flex-shrink-0" />
+                      <ExternalLink className="w-3 h-3 mr-2 shrink-0" />
                       <span className="text-xs truncate">
                         Video {index + 1}: {video.video_name}
                       </span>

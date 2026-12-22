@@ -2030,7 +2030,7 @@ export default function Globe() {
           actually has that layer on the map — a control that does nothing is worse than no
           control. Choices persist across reloads (see usePersistentToggle). */}
       {hasOverlays && (
-        <fieldset className="absolute bottom-4 left-4 bg-black/90 backdrop-blur-sm text-white px-3 py-2.5 rounded-lg shadow-lg max-w-[17rem]">
+        <fieldset className="absolute bottom-4 left-4 bg-black/90 backdrop-blur-xs text-white px-3 py-2.5 rounded-lg shadow-lg max-w-68">
           <legend className="text-xs font-semibold mb-2 text-gray-200">Localization overlays</legend>
 
           <div className="space-y-2">
@@ -2116,7 +2116,7 @@ export default function Globe() {
 
       {/* Heatmap Legend - moved to bottom right */}
       {(selectedMetrics.length > 0 || cityData.length > 0) && (
-        <div className="absolute bottom-4 right-4 bg-black/90 backdrop-blur-sm text-white p-4 rounded-lg text-sm shadow-lg max-w-xs">
+        <div className="absolute bottom-4 right-4 bg-black/90 backdrop-blur-xs text-white p-4 rounded-lg text-sm shadow-lg max-w-xs">
           <div className="font-semibold mb-3 text-base">
             🗺️ {METRIC_CONFIG[selectedMetrics[0] || 'coverage']?.name || selectedMetrics[0]}
           </div>
