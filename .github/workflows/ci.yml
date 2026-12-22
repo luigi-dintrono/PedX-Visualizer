@@ -14,8 +14,8 @@ jobs:
     name: Typecheck, lint, build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -24,8 +24,7 @@ jobs:
       # running tsc first gives a faster, clearer failure than the build does.
       - run: npm run typecheck
       - run: npm test
-      # 0 errors required. Warnings (known React-Compiler-rule debt) are printed, not blocking.
-      - run: npm run lint
+      - run: npm run lint -- --max-warnings 0
       - run: npm run build
         env:
           # The DB pool is created at import time but never connects during the build.
@@ -47,8 +46,8 @@ jobs:
     env:
       DATABASE_URL: postgresql://postgres:ci@localhost:5432/pedx
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm

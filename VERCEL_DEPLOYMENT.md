@@ -17,7 +17,7 @@ Vercel doesn't host databases, so you'll need a separate PostgreSQL service. Her
 1. Go to [neon.tech](https://neon.tech)
 2. Sign up for a free account
 3. Create a new project
-4. Copy the connection string (it will look like: `postgresql://user:password@host/database?sslmode=require`)
+4. Copy the connection string (it will look like: `postgresql://user:password@host/database?sslmode=verify-full`)
 
 ### Option B: Supabase (Free Tier Available)
 1. Go to [supabase.com](https://supabase.com)
@@ -77,7 +77,7 @@ Vercel doesn't host databases, so you'll need a separate PostgreSQL service. Her
    Click "Environment Variables" and add the following:
 
    ```
-   DATABASE_URL=postgresql://user:password@host/database?sslmode=require
+   DATABASE_URL=postgresql://user:password@host/database?sslmode=verify-full
    NEXT_PUBLIC_CESIUM_ION_TOKEN=your_cesium_ion_token_here
    NODE_ENV=production
    ```
@@ -163,7 +163,7 @@ Vercel doesn't host databases, so you'll need a separate PostgreSQL service. Her
 
 | Variable | Description | Example |
 |----------|-------------|---------|
-| `DATABASE_URL` | PostgreSQL connection string | `postgresql://user:pass@host/db?sslmode=require` |
+| `DATABASE_URL` | PostgreSQL connection string | `postgresql://user:pass@host/db?sslmode=verify-full` |
 | `NEXT_PUBLIC_CESIUM_ION_TOKEN` | Cesium Ion access token | `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...` |
 | `NODE_ENV` | Environment mode | `production` |
 
@@ -209,7 +209,7 @@ For database updates, you can:
 3. Set up a CI/CD pipeline to run migrations
 
 ### Database Connection Security
-- Always use SSL connections in production (`?sslmode=require`)
+- Always use SSL connections in production (`?sslmode=verify-full`)
 - Never commit database credentials to git
 - Use environment variables for all sensitive data
 - Consider using connection pooling for better performance
@@ -271,7 +271,7 @@ Vercel automatically deploys when you push to your main branch:
 ### Database Connection Errors
 - Verify `DATABASE_URL` is correct
 - Check database is accessible from Vercel's IP ranges
-- Ensure SSL is enabled (`?sslmode=require`)
+- Ensure SSL is enabled (`?sslmode=verify-full`)
 - Check database provider's connection limits
 
 ### API Routes Not Working
