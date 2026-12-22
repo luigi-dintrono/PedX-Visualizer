@@ -5,7 +5,9 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
-const { publishRelease, validateRelease, databaseConfig, ANALYTICS_FILES, CORE_COLUMNS, PUBLISH_LOCK } = require('../scripts/publish-release');
+const { Client } = require('pg');
+const { publishRelease, validateRelease, ANALYTICS_FILES, CORE_COLUMNS, PUBLISH_LOCK } = require('../scripts/publish-release');
+const { databaseConfig } = require('../scripts/lib/db-config');
 const { runRateModel } = require('../scripts/run-rate-model');
 
 function csvText(rows, columns) {
@@ -97,10 +99,27 @@ function injected(options = {}) {
 }
 
 test('database TLS verifies certificates unless the explicit insecure option is set', () => {
-  const env = { DATABASE_URL: 'postgres://fixture.invalid/test?sslmode=require' };
-  assert.equal(databaseConfig(env).ssl.rejectUnauthorized, true);
-  assert.equal(databaseConfig({ ...env, DB_SSL_INSECURE: '1' }).ssl.rejectUnauthorized, false);
-  assert.equal(databaseConfig({ DATABASE_URL: 'postgres://localhost/test', NODE_ENV: 'production' }).ssl.rejectUnauthorized, true);
+  // Read the settings pg ends up with: an sslmode in the URL overrides the ssl option.
+  const effective = env => new Client(databaseConfig(env)).connectionParameters.ssl;
+  const verifies = ssl => Boolean(ssl) && ssl.rejectUnauthorized !== false;
+  for (const mode of ['prefer', 'require', 'verify-ca', 'verify-full']) {
+    const env = { DATABASE_URL: `postgres://fixture.invalid/test?sslmode=${mode}&channel_binding=require` };
+    assert.equal(verifies(effective(env)), true, mode);
+    assert.equal(effective({ ...env, DB_SSL_INSECURE: '1' }).rejectUnauthorized, false, mode);
+  }
+  const production = { DATABASE_URL: 'postgres://localhost/test', NODE_ENV: 'production' };
+  assert.equal(verifies(effective(production)), true);
+  assert.equal(effective({ ...production, DB_SSL_INSECURE: '1' }).rejectUnauthorized, false);
+  assert.equal(effective({ DATABASE_URL: 'postgres://localhost/test' }), false);
+  assert.equal(effective({ DATABASE_URL: 'postgres://localhost/test?sslmode=disable' }), false);
+});
+test('connecting with sslmode=require prints no warning', () => {
+  const run = spawnSync(process.execPath, ['-e', `const { Client } = require('pg');
+    const { databaseConfig } = require('./scripts/lib/db-config');
+    new Client(databaseConfig({ DATABASE_URL: 'postgres://fixture.invalid/test?sslmode=require' }));`],
+  { cwd: path.join(__dirname, '..'), encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stderr, '');
 });
 
 test('validation accepts a complete video with zero observed pedestrians', t => {

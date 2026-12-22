@@ -11,6 +11,7 @@ if (!process.env.DATABASE_URL) {
 }
 const fs = require('fs');
 const { Pool } = require('pg');
+const { databaseConfig } = require('./lib/db-config');
 
 const file = process.argv[2];
 if (!file || !fs.existsSync(file)) {
@@ -22,11 +23,7 @@ if (!process.env.DATABASE_URL) {
   process.exit(1);
 }
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: (process.env.DATABASE_URL || '').includes('sslmode=require') || process.env.NODE_ENV === 'production'
-      ? { rejectUnauthorized: false } : false, // honor sslmode=require (e.g. Neon) even outside production
-});
+const pool = new Pool(databaseConfig());
 
 (async () => {
   // Run the whole file inside one transaction on a single client so a failure

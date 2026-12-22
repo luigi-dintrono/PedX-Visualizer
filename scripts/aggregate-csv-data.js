@@ -16,6 +16,7 @@ const path = require('path');
 const csv = require('csv-parser');
 const { Readable } = require('stream');
 const { Pool } = require('pg');
+const { databaseConfig } = require('./lib/db-config');
 
 // Load environment variables from .env.local (for Next.js projects) or .env
 require('dotenv').config({ path: '.env.local' });
@@ -34,11 +35,7 @@ const VERBOSE = process.argv.includes('--verbose');
 const FRESH_START = process.argv.includes('--fresh');
 
 // Database connection
-const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: (process.env.DATABASE_URL || '').includes('sslmode=require') || process.env.NODE_ENV === 'production'
-        ? { rejectUnauthorized: process.env.DB_SSL_INSECURE !== '1' } : false, // honor sslmode=require (e.g. Neon) even outside production
-});
+const pool = new Pool(databaseConfig());
 
 // Helper function for logging
 function log(message, data = null) {
@@ -86,6 +83,15 @@ function safeBoolean(value) {
     if (['true', 'yes', 't', 'y'].includes(s)) return true;
     if (['false', 'no', 'f', 'n'].includes(s)) return false;
     throw new Error(`Invalid boolean token: ${value}`);
+}
+
+// PedX-Insight labels an observation Day, Evening or Night. Only Day asserts daylight: its
+// JAAD validation scores the classifier with Evening counted as night, so the same rule applies here.
+function safeDaytime(value) {
+    const label = String(value ?? '').trim().toLowerCase();
+    if (label === 'day') return true;
+    if (label === 'evening' || label === 'night') return false;
+    return safeBoolean(value);
 }
 
 // Helper function to safely parse integer values
@@ -185,6 +191,30 @@ async function readCSV(filePath) {
 }
 
 // Database operations
+// Columns that a re-import does not simply overwrite.
+//
+// Duration is coalesced. [A1] rows written after the source video was deleted carry a
+// blank duration, and re-importing one used to erase a good stored value every night.
+// Duration is version-independent physics, so a stored value is never stale. The pair
+// moves together: two independent COALESCEs could keep a stored duration while adopting
+// the incoming source label, leaving the provenance describing a value it did not produce.
+// Do NOT extend this to the metric columns or to code_version: a re-import must be able to
+// retract a value, or a stale legacy_1hz number stays in a dense_v2 row with nothing marking it.
+const VIDEO_UPDATES = {
+    duration_seconds: 'COALESCE(EXCLUDED.duration_seconds, videos.duration_seconds)',
+    duration_source: 'CASE WHEN EXCLUDED.duration_seconds IS NOT NULL THEN EXCLUDED.duration_source ELSE videos.duration_source END',
+    data_collected_date: 'COALESCE(EXCLUDED.data_collected_date, videos.data_collected_date)',
+    first_imported_at: 'COALESCE(videos.first_imported_at, CURRENT_TIMESTAMP)',
+    last_updated_at: 'CURRENT_TIMESTAMP',
+};
+// Coordinates belong to a source snapshot too. A header-only location artifact must not
+// inherit points from a previous clip/release.
+const LOCATION_IS_STALE = 'EXCLUDED.dataset_release_id IS NOT NULL OR videos.source_video_sha256 IS DISTINCT FROM EXCLUDED.source_video_sha256';
+const LOCATION_COLUMNS = ['latitude', 'longitude', 'localization_confidence', 'street_name',
+    'localization_status', 'localization_spread_m', 'localization_candidates', 'localization_route',
+    'localization_route_length_m', 'localization_trajectory_source', 'localization_source_video_sha256',
+    'localization_analysis_run_id', 'localization_origin_run_id', 'localized_at'];
+
 class DatabaseAggregator {
     constructor({ db = pool, csvDir = CSV_DIR, releaseManifest = null } = {}) {
         this.db = db;
@@ -304,6 +334,7 @@ class DatabaseAggregator {
     }
 
     async aggregateCities(videoData) {
+        const cities = new Map();
         for (const row of videoData) {
             // Resolution is descriptive context, never proof that the searched city is in the clip.
             // An explicit producer identity always wins over local name lookup.
@@ -312,8 +343,8 @@ class DatabaseAggregator {
             const token = value => String(value || 'unknown').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || 'unknown';
             const identity = explicit || `place:${token(row.iso3 || row.country)}:${token(row.admin1_code || row.state)}:${token(row.city)}`;
             row._cityIdentity = identity;
-            if (this.cityCache.has(identity)) continue;
-            const data = {
+            if (this.cityCache.has(identity) || cities.has(identity)) continue;
+            cities.set(identity, {
                 external_city_id: identity, city: cleanString(row.city), state: cleanString(row.state),
                 country: cleanString(row.country) || 'Unknown', admin1_code: cleanString(row.admin1_code),
                 iso3: cleanString(row.iso3), continent: cleanString(row.continent),
@@ -322,21 +353,35 @@ class DatabaseAggregator {
                 population_country: safeInteger(row.population_country), traffic_mortality: safeNumeric(row.traffic_mortality),
                 literacy_rate: safeNumeric(row.literacy_rate), avg_height: safeNumeric(row.avg_height),
                 med_age: safeNumeric(row.med_age), gini: safeNumeric(row.gini),
-            };
-            // Adopt a legacy row only when country/admin/name identify one unambiguous row.
-            const legacy = await this.db.query(`SELECT id FROM cities WHERE external_city_id IS NULL
-                AND city = $1 AND country = $2 AND COALESCE(state, '') = COALESCE($3, '')`,
-                [data.city, data.country, data.state]);
-            if (legacy.rows.length === 1) {
-                await this.db.query('UPDATE cities SET external_city_id = $1 WHERE id = $2', [identity, legacy.rows[0].id]);
-            } else if (legacy.rows.length > 1) throw new Error(`Ambiguous legacy city: ${identity}`);
-            const columns = Object.keys(data);
-            const update = columns.filter(column => column !== 'external_city_id').map(column => `${column} = EXCLUDED.${column}`).join(', ');
-            const result = await this.db.query(`INSERT INTO cities (${columns.join(', ')})
-                VALUES (${columns.map((_, i) => `$${i + 1}`).join(', ')})
-                ON CONFLICT (external_city_id) DO UPDATE SET ${update}, updated_at = CURRENT_TIMESTAMP RETURNING id`, Object.values(data));
-            this.cityCache.set(identity, result.rows[0].id);
+            });
         }
+        if (!cities.size) return;
+
+        // Adopt a legacy row only when country/admin/name identify one unambiguous row.
+        const place = row => JSON.stringify([row.city, row.country, row.state ?? '']);
+        const legacy = new Map();
+        const unversioned = await this.db.query('SELECT id, city, country, state FROM cities WHERE external_city_id IS NULL');
+        for (const row of unversioned.rows) legacy.set(place(row), [...(legacy.get(place(row)) ?? []), row.id]);
+        const adopted = { ids: [], identities: [] };
+        for (const [identity, data] of cities) {
+            const ids = legacy.get(place(data));
+            if (!ids) continue;
+            if (ids.length > 1) throw new Error(`Ambiguous legacy city: ${identity}`);
+            adopted.ids.push(ids[0]);
+            adopted.identities.push(identity);
+            legacy.delete(place(data));
+        }
+        if (adopted.ids.length) {
+            await this.db.query(`UPDATE cities SET external_city_id = adopted.identity
+                FROM unnest($1::int[], $2::text[]) AS adopted(id, identity) WHERE cities.id = adopted.id`,
+                [adopted.ids, adopted.identities]);
+        }
+
+        const rows = [...cities.values()];
+        const update = Object.keys(rows[0]).filter(column => column !== 'external_city_id').map(column => `${column} = EXCLUDED.${column}`).join(', ');
+        const stored = await this.insertRows('cities', rows, `ON CONFLICT (external_city_id)
+            DO UPDATE SET ${update}, updated_at = CURRENT_TIMESTAMP RETURNING id, external_city_id`);
+        for (const row of stored) this.cityCache.set(row.external_city_id, row.id);
     }
 
     async aggregateVideos(videoData, timeMap) {
@@ -347,7 +392,7 @@ class DatabaseAggregator {
         }
 
         const importDate = new Date();
-
+        const videos = [];
         for (const row of videoData) {
             try {
                 // Must match the key built in aggregateCities() AFTER enrichCityRow() mutated
@@ -451,212 +496,6 @@ class DatabaseAggregator {
                     import_batch_id: this.currentImportBatchId
                 };
 
-                // Check if video already exists
-                const existing = await this.db.query(
-                    'SELECT id, first_imported_at FROM videos WHERE link = $1',
-                    [videoDataValues.link]
-                );
-
-                const isUpdate = existing.rows.length > 0;
-                const firstImportedAt = isUpdate 
-                    ? existing.rows[0].first_imported_at 
-                    : importDate;
-
-                const result = await this.db.query(`
-                    INSERT INTO videos (
-                        city_id, link, video_name, city_link, duration_seconds, total_frames,
-                        analysis_seconds, total_pedestrians, total_crossed_pedestrians,
-                        average_age, phone_usage_ratio, risky_crossing_ratio, run_red_light_ratio,
-                        crosswalk_usage_ratio, traffic_signs_ratio, total_vehicles, top3_vehicles,
-                        main_weather, sidewalk_prob, crosswalk_prob, traffic_light_prob,
-                        avg_road_width, crack_prob, potholes_prob, police_car_prob,
-                        arrow_board_prob, cones_prob, accident_prob, crossing_time, crossing_speed,
-                        measured_walking_speed_mps,
-                        measured_crossing_speed_mps, measured_crossing_speed_n, pipeline_version, pet_severe_conflicts, pet_moderate_conflicts, pet_queued_interactions, pet_min_s, vehicle_median_speed_mps, vehicle_p85_speed_mps, mean_headway_s, platoon_frac, vehicle_flow_per_min, anticipatory_start_frac, mean_red_exposure_s, hesitation_rate, aborted_start_rate, evasive_event_count, n_social_groups, grouped_pedestrians, look_before_cross_frac, looked_both_ways_frac, median_cadence_hz, cadence_n,
-                        data_collected_date, import_batch_id, first_imported_at, last_updated_at,
-                        risky_crossing_coverage, unsignalled_crossing_ratio, duration_source,
-                        code_version
-                    ) VALUES (
-                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                        $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,
-                        $31, $32, $33, $34, $35,
-                        $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58,
-                        $59, $60, $61,
-                        $62
-                    )
-                    ON CONFLICT (link)
-                    DO UPDATE SET
-                        city_id = EXCLUDED.city_id,
-                        video_name = EXCLUDED.video_name,
-                        city_link = EXCLUDED.city_link,
-                        -- Duration ONLY is coalesced. [A1] rows written after the source
-                        -- video was deleted carry a blank duration, and re-importing one
-                        -- used to erase a good stored value every night. Duration is
-                        -- version-independent physics, so a stored value is never stale.
-                        -- Do NOT extend this to the metric columns: that would make it
-                        -- impossible for a re-import to retract a value, leaving a stale
-                        -- legacy_1hz number sitting in a dense_v2 row with nothing marking it.
-                        -- The pair must move together: two independent COALESCEs could keep
-                        -- a stored duration while adopting the incoming row's source label
-                        -- (or vice versa), leaving the provenance describing a value it did
-                        -- not produce.
-                        duration_seconds = COALESCE(EXCLUDED.duration_seconds, videos.duration_seconds),
-                        duration_source = CASE
-                            WHEN EXCLUDED.duration_seconds IS NOT NULL THEN EXCLUDED.duration_source
-                            ELSE videos.duration_source
-                        END,
-                        total_frames = EXCLUDED.total_frames,
-                        -- Not coalesced: a re-import from an unstamped run must clear the
-                        -- stamp, or the row would claim code it was not produced by.
-                        code_version = EXCLUDED.code_version,
-                        analysis_seconds = EXCLUDED.analysis_seconds,
-                        total_pedestrians = EXCLUDED.total_pedestrians,
-                        total_crossed_pedestrians = EXCLUDED.total_crossed_pedestrians,
-                        average_age = EXCLUDED.average_age,
-                        phone_usage_ratio = EXCLUDED.phone_usage_ratio,
-                        risky_crossing_ratio = EXCLUDED.risky_crossing_ratio,
-                        risky_crossing_coverage = EXCLUDED.risky_crossing_coverage,
-                        unsignalled_crossing_ratio = EXCLUDED.unsignalled_crossing_ratio,
-                        run_red_light_ratio = EXCLUDED.run_red_light_ratio,
-                        crosswalk_usage_ratio = EXCLUDED.crosswalk_usage_ratio,
-                        traffic_signs_ratio = EXCLUDED.traffic_signs_ratio,
-                        total_vehicles = EXCLUDED.total_vehicles,
-                        top3_vehicles = EXCLUDED.top3_vehicles,
-                        main_weather = EXCLUDED.main_weather,
-                        sidewalk_prob = EXCLUDED.sidewalk_prob,
-                        crosswalk_prob = EXCLUDED.crosswalk_prob,
-                        traffic_light_prob = EXCLUDED.traffic_light_prob,
-                        avg_road_width = EXCLUDED.avg_road_width,
-                        crack_prob = EXCLUDED.crack_prob,
-                        potholes_prob = EXCLUDED.potholes_prob,
-                        police_car_prob = EXCLUDED.police_car_prob,
-                        arrow_board_prob = EXCLUDED.arrow_board_prob,
-                        cones_prob = EXCLUDED.cones_prob,
-                        accident_prob = EXCLUDED.accident_prob,
-                        crossing_time = EXCLUDED.crossing_time,
-                        crossing_speed = EXCLUDED.crossing_speed,
-                        measured_walking_speed_mps = EXCLUDED.measured_walking_speed_mps,
-                        measured_crossing_speed_mps = EXCLUDED.measured_crossing_speed_mps,
-                        measured_crossing_speed_n = EXCLUDED.measured_crossing_speed_n,
-                        pipeline_version = EXCLUDED.pipeline_version,
-                        pet_severe_conflicts = EXCLUDED.pet_severe_conflicts,
-                        pet_moderate_conflicts = EXCLUDED.pet_moderate_conflicts,
-                        pet_queued_interactions = EXCLUDED.pet_queued_interactions,
-                        pet_min_s = EXCLUDED.pet_min_s,
-                        vehicle_median_speed_mps = EXCLUDED.vehicle_median_speed_mps,
-                        vehicle_p85_speed_mps = EXCLUDED.vehicle_p85_speed_mps,
-                        mean_headway_s = EXCLUDED.mean_headway_s,
-                        platoon_frac = EXCLUDED.platoon_frac,
-                        vehicle_flow_per_min = EXCLUDED.vehicle_flow_per_min,
-                        anticipatory_start_frac = EXCLUDED.anticipatory_start_frac,
-                        mean_red_exposure_s = EXCLUDED.mean_red_exposure_s,
-                        hesitation_rate = EXCLUDED.hesitation_rate,
-                        aborted_start_rate = EXCLUDED.aborted_start_rate,
-                        evasive_event_count = EXCLUDED.evasive_event_count,
-                        n_social_groups = EXCLUDED.n_social_groups,
-                        grouped_pedestrians = EXCLUDED.grouped_pedestrians,
-                        look_before_cross_frac = EXCLUDED.look_before_cross_frac,
-                        looked_both_ways_frac = EXCLUDED.looked_both_ways_frac,
-                        median_cadence_hz = EXCLUDED.median_cadence_hz,
-                        cadence_n = EXCLUDED.cadence_n,
-                        data_collected_date = COALESCE(EXCLUDED.data_collected_date, videos.data_collected_date),
-                        import_batch_id = EXCLUDED.import_batch_id,
-                        last_updated_at = CURRENT_TIMESTAMP,
-                        updated_at = CURRENT_TIMESTAMP,
-                        -- Preserve first_imported_at if it exists
-                        first_imported_at = COALESCE(videos.first_imported_at, CURRENT_TIMESTAMP)
-                    RETURNING id, first_imported_at
-                `, [
-                    videoDataValues.city_id,
-                    videoDataValues.link,
-                    videoDataValues.video_name,
-                    videoDataValues.city_link,
-                    videoDataValues.duration_seconds,
-                    videoDataValues.total_frames,
-                    videoDataValues.analysis_seconds,
-                    videoDataValues.total_pedestrians,
-                    videoDataValues.total_crossed_pedestrians,
-                    videoDataValues.average_age,
-                    videoDataValues.phone_usage_ratio,
-                    videoDataValues.risky_crossing_ratio,
-                    videoDataValues.run_red_light_ratio,
-                    videoDataValues.crosswalk_usage_ratio,
-                    videoDataValues.traffic_signs_ratio,
-                    videoDataValues.total_vehicles,
-                    videoDataValues.top3_vehicles,
-                    videoDataValues.main_weather,
-                    videoDataValues.sidewalk_prob,
-                    videoDataValues.crosswalk_prob,
-                    videoDataValues.traffic_light_prob,
-                    videoDataValues.avg_road_width,
-                    videoDataValues.crack_prob,
-                    videoDataValues.potholes_prob,
-                    videoDataValues.police_car_prob,
-                    videoDataValues.arrow_board_prob,
-                    videoDataValues.cones_prob,
-                    videoDataValues.accident_prob,
-                    videoDataValues.crossing_time,
-                    videoDataValues.crossing_speed,
-                    videoDataValues.measured_walking_speed_mps,
-                    videoDataValues.measured_crossing_speed_mps,
-                    videoDataValues.measured_crossing_speed_n,
-                    videoDataValues.pipeline_version,
-                    videoDataValues.pet_severe_conflicts,
-                    videoDataValues.pet_moderate_conflicts,
-                    videoDataValues.pet_queued_interactions,
-                    videoDataValues.pet_min_s,
-                    videoDataValues.vehicle_median_speed_mps,
-                    videoDataValues.vehicle_p85_speed_mps,
-                    videoDataValues.mean_headway_s,
-                    videoDataValues.platoon_frac,
-                    videoDataValues.vehicle_flow_per_min,
-                    videoDataValues.anticipatory_start_frac,
-                    videoDataValues.mean_red_exposure_s,
-                    videoDataValues.hesitation_rate,
-                    videoDataValues.aborted_start_rate,
-                    videoDataValues.evasive_event_count,
-                    videoDataValues.n_social_groups,
-                    videoDataValues.grouped_pedestrians,
-                    videoDataValues.look_before_cross_frac,
-                    videoDataValues.looked_both_ways_frac,
-                    videoDataValues.median_cadence_hz,
-                    videoDataValues.cadence_n,
-                    videoDataValues.data_collected_date,
-                    videoDataValues.import_batch_id,
-                    firstImportedAt,
-                    importDate,
-                    // $59-$61, appended at the end of both the column list and this
-                    // array so the existing $1..$58 numbering is untouched (2026-09-07).
-                    videoDataValues.risky_crossing_coverage,
-                    videoDataValues.unsignalled_crossing_ratio,
-                    videoDataValues.duration_source,
-                    // $62 (2026-10-10)
-                    videoDataValues.code_version
-                ]);
-                
-                // Track update history if video was updated (not first import)
-                if (isUpdate) {
-                    try {
-                        await this.db.query(`
-                            INSERT INTO video_update_history (
-                                video_id, import_batch_id, updated_at,
-                                risky_crossing_ratio, run_red_light_ratio, crosswalk_usage_ratio,
-                                total_pedestrians, metrics_snapshot
-                            ) VALUES ($1, $2, CURRENT_TIMESTAMP, $3, $4, $5, $6, $7)
-                        `, [
-                            result.rows[0].id,
-                            this.currentImportBatchId,
-                            videoDataValues.risky_crossing_ratio,
-                            videoDataValues.run_red_light_ratio,
-                            videoDataValues.crosswalk_usage_ratio,
-                            videoDataValues.total_pedestrians,
-                            JSON.stringify(videoDataValues)
-                        ]);
-                    } catch (historyError) {
-                        throw historyError;
-                    }
-                }
-                
                 let validity = {};
                 if (row.metric_validity) {
                     validity = JSON.parse(row.metric_validity);
@@ -684,43 +523,56 @@ class DatabaseAggregator {
                 for (const column of ['discovered_at', 'analyzed_at', 'recorded_at']) {
                     if (metadata[column] && !Number.isFinite(Date.parse(metadata[column]))) throw new Error(`Invalid ${column} for ${row.link}`);
                 }
-                const metaColumns = Object.keys(metadata);
-                const sourceParameter = metaColumns.indexOf('source_video_sha256') + 1;
-                const releaseParameter = metaColumns.indexOf('dataset_release_id') + 1;
-                // Coordinates belong to a source snapshot too. A header-only location
-                // artifact must not inherit points from a previous clip/release.
-                const clearLocation = `$${releaseParameter}::text IS NOT NULL OR source_video_sha256 IS DISTINCT FROM $${sourceParameter}::text`;
-                const locationColumns = ['latitude', 'longitude', 'localization_confidence', 'street_name',
-                    'localization_status', 'localization_spread_m', 'localization_candidates', 'localization_route',
-                    'localization_route_length_m', 'localization_trajectory_source', 'localization_source_video_sha256',
-                    'localization_analysis_run_id', 'localization_origin_run_id', 'localized_at'];
-                const assignments = metaColumns.map((column, i) => `${column} = $${i + 1}`);
-                assignments.push(...locationColumns.map(column => `${column} = CASE WHEN ${clearLocation} THEN NULL ELSE ${column} END`));
-                await this.db.query(`UPDATE videos SET ${assignments.join(', ')}
-                    WHERE id = $${metaColumns.length + 1}`, [...Object.values(metadata), result.rows[0].id]);
-                this.videoCache.set(row.link, result.rows[0].id);
-                log(`Video processed: ${row.video_name} (${isUpdate ? 'updated' : 'new'})`);
+                videos.push({ link: row.link, values: videoDataValues, metadata });
             } catch (error) {
                 throw new Error(`Video import failed: ${row.link}`, { cause: error });
             }
         }
-        
-        log(`Processed ${videoData.length} videos`);
+        if (!videos.length) return;
+
+        const known = await this.db.query('SELECT link FROM videos WHERE link = ANY($1::text[])', [videos.map(({ values }) => values.link)]);
+        const existing = new Set(known.rows.map(row => row.link));
+        const rows = videos.map(({ values, metadata }) => ({
+            ...values, first_imported_at: importDate, last_updated_at: importDate, ...metadata,
+        }));
+        const assignments = Object.keys(rows[0]).filter(column => column !== 'link')
+            .map(column => `${column} = ${VIDEO_UPDATES[column] ?? `EXCLUDED.${column}`}`);
+        assignments.push(...LOCATION_COLUMNS.map(column => `${column} = CASE WHEN ${LOCATION_IS_STALE} THEN NULL ELSE videos.${column} END`));
+        const stored = await this.insertRows('videos', rows,
+            `ON CONFLICT (link) DO UPDATE SET ${assignments.join(', ')} RETURNING id, link`);
+        const ids = new Map(stored.map(row => [row.link, row.id]));
+        for (const { link, values } of videos) this.videoCache.set(link, ids.get(values.link));
+
+        // Keep the history of videos that were already imported.
+        await this.insertRows('video_update_history', videos.filter(({ values }) => existing.has(values.link)).map(({ values }) => ({
+            video_id: ids.get(values.link),
+            import_batch_id: this.currentImportBatchId,
+            risky_crossing_ratio: values.risky_crossing_ratio,
+            run_red_light_ratio: values.run_red_light_ratio,
+            crosswalk_usage_ratio: values.crosswalk_usage_ratio,
+            total_pedestrians: values.total_pedestrians,
+            metrics_snapshot: JSON.stringify(values),
+        })));
+
+        log(`Processed ${videos.length} videos (${existing.size} updated)`);
     }
 
     // One statement per few hundred rows. A statement per row costs one network round trip
     // each, which dominated publishing to a remote database.
-    async insertRows(table, rows) {
-        if (!rows.length) return;
+    async insertRows(table, rows, onConflict = '') {
+        const returned = [];
+        if (!rows.length) return returned;
         const columns = Object.keys(rows[0]);
         // PostgreSQL accepts at most 65,535 parameters in one statement.
         const size = Math.min(500, Math.floor(65535 / columns.length));
         for (let start = 0; start < rows.length; start += size) {
             const chunk = rows.slice(start, start + size);
             const tuples = chunk.map((_, row) => `(${columns.map((_, column) => `$${row * columns.length + column + 1}`).join(', ')})`);
-            await this.db.query(`INSERT INTO ${table} (${columns.join(', ')}) VALUES ${tuples.join(', ')}`,
+            const result = await this.db.query(`INSERT INTO ${table} (${columns.join(', ')}) VALUES ${tuples.join(', ')} ${onConflict}`,
                 chunk.flatMap(row => columns.map(column => row[column])));
+            returned.push(...result.rows);
         }
+        return returned;
     }
 
     async aggregatePedestrians(pedestrianData) {
@@ -767,7 +619,7 @@ class DatabaseAggregator {
                     vest_dress: safeBoolean(row.vest_dress),
                     sling_dress: safeBoolean(row.sling_dress),
                     weather: cleanString(row.weather),
-                    daytime: safeBoolean(row.daytime),
+                    daytime: safeDaytime(row.daytime),
                     police_car: safeBoolean(row.police_car),
                     arrow_board: safeBoolean(row.arrow_board),
                     cones: safeBoolean(row.cones),

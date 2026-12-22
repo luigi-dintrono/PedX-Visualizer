@@ -7,6 +7,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { parse } = require('csv-parse/sync');
 const { validateCoreRows } = require('./lib/import-contract');
+const { databaseConfig } = require('./lib/db-config');
 
 const PUBLISH_LOCK = 1735025711;
 const CORE_COLUMNS = {
@@ -116,12 +117,6 @@ function validateProducerMetadata(videos, pedestrians) {
       throw new Error(`Pedestrian analysis_run_id does not match parent video: ${link}/${idToken}`);
     }
   }
-}
-
-function databaseConfig(env = process.env) {
-  return { connectionString: env.DATABASE_URL,
-    ssl: (env.DATABASE_URL || '').includes('sslmode=require') || env.NODE_ENV === 'production'
-      ? { rejectUnauthorized: env.DB_SSL_INSECURE !== '1' } : false };
 }
 
 function artifactPath(value) {
@@ -364,4 +359,4 @@ async function main(argv = process.argv.slice(2)) {
   console.log(JSON.stringify(await publishRelease(options)));
 }
 if (require.main === module) main().catch(error => { console.error(`Release publication failed: ${error.message}`); process.exitCode = 1; });
-module.exports = { publishRelease, validateRelease, main, databaseConfig, CORE_COLUMNS, ANALYTICS_FILES, PUBLISH_LOCK };
+module.exports = { publishRelease, validateRelease, main, CORE_COLUMNS, ANALYTICS_FILES, PUBLISH_LOCK };

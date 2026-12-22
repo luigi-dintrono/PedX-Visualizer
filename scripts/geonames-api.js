@@ -7,12 +7,11 @@
 
 require('dotenv').config();
 const { Pool } = require('pg');
+const { databaseConfig } = require('./lib/db-config');
 
 class GeoNamesAPI {
     constructor(options = {}) {
-        this.pool = new Pool({
-            connectionString: process.env.DATABASE_URL,
-        });
+        this.pool = new Pool(databaseConfig());
         
         // GeoNames API configuration
         this.baseUrl = 'http://api.geonames.org';

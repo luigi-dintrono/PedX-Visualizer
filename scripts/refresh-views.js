@@ -12,17 +12,14 @@ if (!process.env.DATABASE_URL) {
   require('dotenv').config({ path: '.env' });
 }
 const { Pool } = require('pg');
+const { databaseConfig } = require('./lib/db-config');
 
 async function refreshViews() {
   if (!process.env.DATABASE_URL) {
     console.error('❌ DATABASE_URL is not set (checked .env.local and .env)');
     process.exit(1);
   }
-  const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: (process.env.DATABASE_URL || '').includes('sslmode=require') || process.env.NODE_ENV === 'production'
-        ? { rejectUnauthorized: false } : false, // honor sslmode=require (e.g. Neon) even outside production
-  });
+  const pool = new Pool(databaseConfig());
   try {
     console.log('🔄 Refreshing materialized views...');
     await pool.query('SELECT refresh_materialized_views();');
