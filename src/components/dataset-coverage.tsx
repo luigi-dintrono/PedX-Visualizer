@@ -30,7 +30,8 @@ export function DatasetCoverage() {
   }))].sort().join(',')
 
   // The city list can reveal a newly published release; read its coverage again.
-  useEffect(() => { void mutate() }, [cohortReleaseKey, mutate])
+  const outdated = !!coverage && !!cohortReleaseKey && [...coverage.datasetReleaseIds].sort().join(',') !== cohortReleaseKey
+  useEffect(() => { if (outdated) void mutate() }, [outdated, mutate])
 
   const experimental = granularFilters.includeExperimental
   const archive = coverage?.coverageScope === 'audit_archive'

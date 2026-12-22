@@ -243,10 +243,10 @@ export function InfoSidebar() {
     return `n=${n} known observations; confidence interval unavailable for this cohort and release`
   }
 
-  const formatNumber = (value: string | number | null | undefined, decimals: number = 2): string => {
+  const formatNumber = (value: string | number | null | undefined, decimals: number = 2, unit = ''): string => {
     if (value === null || value === undefined) return 'N/A'
     const num = typeof value === 'string' ? Number(value) : value
-    return isNaN(num) ? 'N/A' : num.toFixed(decimals)
+    return isNaN(num) ? 'N/A' : num.toFixed(decimals) + unit
   }
 
   // Calculate percentage difference vs global for a metric
@@ -634,7 +634,7 @@ export function InfoSidebar() {
                                 {city.deltaVsGlobal > 0 ? '↑' : '↓'} {Math.abs(city.deltaVsGlobal).toFixed(1)}% vs global
                               </span>
                             )}
-                            <span>{city.videoCount} videos</span>
+                            <span>{city.videoCount} {city.videoCount === 1 ? 'video' : 'videos'}</span>
                           </div>
                           {city.estimate && (
                             // One video is one place, one time, one camera, so a single-video
@@ -938,7 +938,7 @@ export function InfoSidebar() {
             <div className="flex items-center gap-4 text-sm text-muted-foreground">
               <div className="flex items-center gap-1">
                 <Eye className="w-4 h-4" />
-                {filteredCityData.total_videos || 0} videos analyzed
+                {filteredCityData.total_videos || 0} {Number(filteredCityData.total_videos) === 1 ? 'video' : 'videos'} analyzed
               </div>
               {/* "Pedestrians" was ambiguous: this number is the count of rows in the
                   pedestrians table (the denominator of every rate metric shown below), which
@@ -968,7 +968,7 @@ export function InfoSidebar() {
                   </div>
                   <LineChart className="w-4 h-4 text-muted-foreground" />
                 </div>
-                <div className="text-lg font-bold">{formatNumber(filteredCityData.avg_crossing_speed, 2)} m/s</div>
+                <div className="text-lg font-bold">{formatNumber(filteredCityData.avg_crossing_speed, 2, ' m/s')}</div>
                 <div className={`text-xs ${getMetricDelta('crossing_speed', filteredCityData.avg_crossing_speed).color}`}>
                   {getMetricDelta('crossing_speed', filteredCityData.avg_crossing_speed).formatted} vs global
                 </div>
@@ -1002,7 +1002,7 @@ export function InfoSidebar() {
                 </div>
                 {filteredCityData.avg_measured_walking_speed != null ? (
                   <>
-                    <div className="text-lg font-bold">{formatNumber(filteredCityData.avg_measured_walking_speed, 2)} m/s</div>
+                    <div className="text-lg font-bold">{formatNumber(filteredCityData.avg_measured_walking_speed, 2, ' m/s')}</div>
                     <div className={`text-xs ${getMetricDelta('measured_walking_speed', filteredCityData.avg_measured_walking_speed).color}`}>
                       {getMetricDelta('measured_walking_speed', filteredCityData.avg_measured_walking_speed).formatted} vs global (measured)
                     </div>
@@ -1033,7 +1033,7 @@ export function InfoSidebar() {
                   </div>
                   <LineChart className="w-4 h-4 text-muted-foreground" />
                 </div>
-                <div className="text-lg font-bold">{formatNumber(filteredCityData.avg_crossing_time, 1)}s</div>
+                <div className="text-lg font-bold">{formatNumber(filteredCityData.avg_crossing_time, 1, ' s')}</div>
                 <div className={`text-xs ${getMetricDelta('crossing_time', filteredCityData.avg_crossing_time).color}`}>
                   {getMetricDelta('crossing_time', filteredCityData.avg_crossing_time).formatted} vs global
                 </div>
@@ -1510,7 +1510,7 @@ export function InfoSidebar() {
             </CardHeader>
             <CardContent className="space-y-2">
               <div className="text-sm text-muted-foreground mb-2">
-                {filteredCityData.total_videos || 0} videos {cityVideos.length > 0 ? '• Sample links:' : ''}
+                {filteredCityData.total_videos || 0} {Number(filteredCityData.total_videos) === 1 ? 'video' : 'videos'} {cityVideos.length > 0 ? '• Sample links:' : ''}
               </div>
               {cityVideos.length > 0 ? (
                 <div className="space-y-1">

@@ -995,7 +995,6 @@ export default function Globe() {
             image: getGradientCanvas(color),
             transparent: true,
           }),
-          heightReference: new Cesium.ConstantProperty(Cesium.HeightReference.CLAMP_TO_GROUND),
           classificationType: Cesium.ClassificationType.TERRAIN,
         },
         // Central marker (billboard) for better visibility and to avoid terrain clipping
@@ -1323,7 +1322,6 @@ export default function Globe() {
               semiMinorAxis: r,
               semiMajorAxis: r,
               material: Cesium.Color.fromCssColorString('#3b82f6').withAlpha(0.10),
-              heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
             },
             show: showUncertaintyRef.current,
             properties: { overlay: 'uncertainty' },
