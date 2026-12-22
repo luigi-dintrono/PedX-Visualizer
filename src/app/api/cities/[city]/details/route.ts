@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { pool } from '@/lib/database';
-import { resolveCityId, AmbiguousCityError } from '@/lib/city-identity';
+import { resolveCityId } from '@/lib/city-identity';
 import { buildCohortQuery, getCohortCities } from '@/lib/cohort';
 import { cohortInsights } from '@/lib/cohort-insights';
 import { finite } from '@/lib/metrics';
+import { errorResponse } from '@/lib/http';
 export async function GET(request: NextRequest, { params }: { params: Promise<{ city: string }> }) {
   try {
     const { city } = await params;
@@ -14,7 +15,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const query = buildCohortQuery(search);
     const [cohort, population] = await Promise.all([
       getCohortCities(search),
-      pool.query(`${query.ctes} SELECT p.*, v.metric_validity FROM population p JOIN eligible_videos v ON v.id = p.video_id JOIN observations o ON o.city_id = v.city_id`, query.values),
+      pool.query(`${query.ctes} SELECT p.weather, p.daytime, p.gender, p.age, p.risky_crossing, p.run_red_light,
+          p.car, p.bus, p.truck, p.motorbike, p.bicycle, v.metric_validity
+        FROM eligible_videos e JOIN videos v ON v.id = e.id
+        JOIN pedestrians p ON p.video_id = e.id${query.pedestrianFilter}`, query.values),
     ]);
     const row = cohort.rows[0];
     if (!row) return NextResponse.json({ success: false, error: 'No eligible observations for this city and cohort' }, { status: 404 });
@@ -59,7 +63,6 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       }
     } });
   } catch (error) {
-    console.error(error);
-    return NextResponse.json({ success: false, error: error instanceof AmbiguousCityError ? error.message : 'City evidence unavailable' }, { status: error instanceof AmbiguousCityError ? 409 : 503 });
+    return errorResponse(error, 'City evidence unavailable');
   }
 }

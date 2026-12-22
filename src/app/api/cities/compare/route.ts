@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getCohortCities } from '@/lib/cohort';
-import { resolveCityId, AmbiguousCityError } from '@/lib/city-identity';
+import { resolveCityId } from '@/lib/city-identity';
 import { METRICS, finite } from '@/lib/metrics';
+import { errorResponse } from '@/lib/http';
 export async function GET(request: NextRequest) {
   try {
     const search = new URL(request.url).searchParams;
@@ -21,5 +22,5 @@ export async function GET(request: NextRequest) {
     const values = (row: Record<string, unknown> | undefined) => Object.fromEntries(Object.entries(METRICS).filter(([, definition]) => !definition.referenceOnly).map(([key, definition]) => [key, { value: row ? finite(row[definition.property]) : null, unit: definition.unit, n: row && definition.sample ? Number(row[definition.sample] || 0) : null }]));
     const data = current.rows.map(row => ({ cityId: row.id, city: row.city, country: row.country, current: values(row), asOfAnalysisDate: values(previous.get(Number(row.id))) }));
     return NextResponse.json({ success: true, data, comparison_date: date, metadata: { timeline_basis: 'analysis', scope: current.scope, notice: 'Both populations come from the current release. The earlier population includes only clips already analyzed by the cutoff; it is not a reconstruction of behavior on a filming date or a prior published release.' } });
-  } catch (error) { console.error(error); return NextResponse.json({ success: false, error: error instanceof AmbiguousCityError ? error.message : 'Analysis comparison unavailable' }, { status: error instanceof AmbiguousCityError ? 409 : 503 }); }
+  } catch (error) { return errorResponse(error, 'Analysis comparison unavailable'); }
 }

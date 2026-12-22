@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getCohortCities } from '@/lib/cohort';
 import { METRICS, finite } from '@/lib/metrics';
+import { errorResponse } from '@/lib/http';
 export async function GET(request: NextRequest) {
   try {
     const cohort = await getCohortCities(new URL(request.url).searchParams);
@@ -15,5 +16,5 @@ export async function GET(request: NextRequest) {
         insight: `Descriptive observations from ${rows.length} eligible cities; citywide differences are not established.`, scope: cohort.scope }];
     });
     return NextResponse.json({ success: true, data, count: data.length });
-  } catch (error) { console.error(error); return NextResponse.json({ success: false, error: 'Metric evidence unavailable' }, { status: 503 }); }
+  } catch (error) { return errorResponse(error, 'Metric evidence unavailable'); }
 }

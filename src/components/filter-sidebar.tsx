@@ -528,7 +528,7 @@ export function FilterSidebar() {
                         <label className="text-xs font-medium text-muted-foreground">Weather</label>
                         <p className="text-xs text-muted-foreground mt-1">Weather and day/night classifiers failed validation; these filters are unavailable.</p>
                         <div className="flex flex-wrap gap-2 mt-1">
-                          {['shine', 'rain', 'cloudy'].map(weather => (
+                          {['shine', 'sunrise', 'rain', 'cloudy'].map(weather => (
                             <Button
                               key={weather}
                               disabled
