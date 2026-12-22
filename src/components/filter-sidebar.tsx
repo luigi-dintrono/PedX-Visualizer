@@ -35,7 +35,7 @@ import {
   AccordionTrigger,
 } from "@/components/ui/accordion"
 import { Button } from "@/components/ui/button"
-import { Slider } from "@/components/ui/slider"
+import { RangeFilter } from "@/components/range-filter"
 import { Switch } from "@/components/ui/switch"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
@@ -435,23 +435,15 @@ export function FilterSidebar() {
                         </div>
                       </div>
                       
-                      <div>
-                        <label className="text-xs font-medium text-muted-foreground">Population</label>
-                        <div className="px-2">
-                          <Slider
-                            value={filters.population}
-                            onValueChange={(value) => updateFilter('population', value as [number, number])}
-                            min={0}
-                            max={50000000}
-                            step={100000}
-                            className="w-full"
-                          />
-                          <div className="flex justify-between text-xs text-muted-foreground mt-1">
-                            <span>{filters.population[0].toLocaleString()}</span>
-                            <span>{filters.population[1].toLocaleString()}</span>
-                          </div>
-                        </div>
-                      </div>
+                      <RangeFilter
+                        label="Population"
+                        value={filters.population}
+                        onCommit={value => updateFilter('population', value)}
+                        min={0}
+                        max={50000000}
+                        step={100000}
+                        format={n => n.toLocaleString()}
+                      />
                       
                       {/* Traffic Mortality filter - commented out
                       <div>
@@ -592,23 +584,15 @@ export function FilterSidebar() {
                       </div>
                       */}
                       
-                      <div>
-                        <label className="text-xs font-medium text-muted-foreground">Avg Road Width (m)</label>
-                        <div className="px-2">
-                          <Slider
-                            value={filters.avgRoadWidth}
-                            onValueChange={(value) => updateFilter('avgRoadWidth', value as [number, number])}
-                            min={0}
-                            max={50}
-                            step={0.5}
-                            className="w-full"
-                          />
-                          <div className="flex justify-between text-xs text-muted-foreground mt-1">
-                            <span>{filters.avgRoadWidth[0]}m</span>
-                            <span>{filters.avgRoadWidth[1]}m</span>
-                          </div>
-                        </div>
-                      </div>
+                      <RangeFilter
+                        label="Avg Road Width (m)"
+                        value={filters.avgRoadWidth}
+                        onCommit={value => updateFilter('avgRoadWidth', value)}
+                        min={0}
+                        max={50}
+                        step={0.5}
+                        format={n => `${n}m`}
+                      />
                       
                       {/* Potholes, Cracks, and Police filters - commented out
                       <div className="grid grid-cols-3 gap-1 text-xs">
@@ -699,41 +683,15 @@ export function FilterSidebar() {
                       </div>
                       */}
                       
-                      <div>
-                        <label className="text-xs font-medium text-muted-foreground">Crossing Speed (m/s)</label>
-                        <div className="px-2">
-                          <Slider
-                            value={filters.crossingSpeed}
-                            onValueChange={(value) => updateFilter('crossingSpeed', value as [number, number])}
-                            min={0}
-                            max={5}
-                            step={0.1}
-                            className="w-full"
-                          />
-                          <div className="flex justify-between text-xs text-muted-foreground mt-1">
-                            <span>{filters.crossingSpeed[0]} m/s</span>
-                            <span>{filters.crossingSpeed[1]} m/s</span>
-                          </div>
-                        </div>
-                      </div>
-                      
-                      <div>
-                        <label className="text-xs font-medium text-muted-foreground">Time to Start (s)</label>
-                        <div className="px-2">
-                          <Slider
-                            value={filters.timeToStart}
-                            onValueChange={(value) => updateFilter('timeToStart', value as [number, number])}
-                            min={0}
-                            max={30}
-                            step={0.5}
-                            className="w-full"
-                          />
-                          <div className="flex justify-between text-xs text-muted-foreground mt-1">
-                            <span>{filters.timeToStart[0]}s</span>
-                            <span>{filters.timeToStart[1]}s</span>
-                          </div>
-                        </div>
-                      </div>
+                      <RangeFilter
+                        label="Crossing Speed (m/s)"
+                        value={filters.crossingSpeed}
+                        onCommit={value => updateFilter('crossingSpeed', value)}
+                        min={0}
+                        max={5}
+                        step={0.1}
+                        format={n => `${n} m/s`}
+                      />
                     </div>
                   </AccordionContent>
                 </AccordionItem>
@@ -765,24 +723,16 @@ export function FilterSidebar() {
                         </div>
                       </div>
                       
-                      <div>
-                        <label className="text-xs font-medium text-muted-foreground">Age Range</label>
-                        <div className="px-2">
-                          <Slider
-                            value={filters.ageRange}
-                            disabled
-                            onValueChange={(value) => updateFilter('ageRange', value as [number, number])}
-                            min={0}
-                            max={100}
-                            step={1}
-                            className="w-full"
-                          />
-                          <div className="flex justify-between text-xs text-muted-foreground mt-1">
-                            <span>{filters.ageRange[0]} years</span>
-                            <span>{filters.ageRange[1]} years</span>
-                          </div>
-                        </div>
-                      </div>
+                      <RangeFilter
+                        label="Age Range"
+                        value={filters.ageRange}
+                        disabled
+                        onCommit={value => updateFilter('ageRange', value)}
+                        min={0}
+                        max={100}
+                        step={1}
+                        format={n => `${n} years`}
+                      />
                       
                       {/* Literacy Rate filter - commented out
                       <div>

@@ -238,8 +238,6 @@ const METRIC_CONFIG: Record<string, MetricConfig> = {
       min: [1, 0, 0, 0.6], // Red for slow (dangerous)
       max: [0, 1, 0, 0.8], // Green for fast (safer)
     },
-    // Gated on the per-pedestrian count, not measured_speed_video_count: the latter is
-    // exactly 1 for all 14 cities that have it, so it cannot discriminate.
     sample: { property: 'measured_walking_ped_sample', minN: 30, noun: 'tracked pedestrians' },
   },
   crossing_time: {
@@ -638,7 +636,6 @@ export default function Globe() {
         data: CityGlobeData[],
         metricType: string,
         Cesium: typeof import('cesium'),
-        onCityClick?: (cityName: string) => void
       ) => Promise<void>)
     | null
   >(null);
@@ -722,7 +719,6 @@ export default function Globe() {
     data: CityGlobeData[],
     metricType: string,
     Cesium: typeof import('cesium'),
-    onCityClick?: (cityName: string) => void
   ) => {
     if (!viewerRef.current) return;
     const viewer = viewerRef.current;
@@ -1074,7 +1070,7 @@ export default function Globe() {
     // selected, because this function early-returns in that case.
 
 
-  }, [getColorForMetric, videoDataSourceRef]);
+  }, [getColorForMetric]);
 
   // Create video markers on globe
   const createVideoMarkers = useCallback(async (
@@ -1490,16 +1486,21 @@ export default function Globe() {
 
   // Initialize Cesium
   useEffect(() => {
+    // Loading Cesium is asynchronous; an unmount in between must not leave a viewer behind.
+    let disposed = false;
+    let timeoutId: ReturnType<typeof setTimeout>;
     const initCesium = async () => {
+      if (disposed) return;
       if (!cesiumContainer.current) {
         console.warn('Cesium container not ready, retrying...');
-        setTimeout(initCesium, 100);
+        timeoutId = setTimeout(initCesium, 100);
         return;
       }
 
       // loadCesium sets window.CESIUM_BASE_URL (env-configurable, documented in
       // env.example) before the bundle script executes.
       const Cesium = await loadCesium();
+      if (disposed || !cesiumContainer.current) return;
 
       // Prefer the env-provided Ion token. The committed literal is a fallback so
       // the app keeps working, but it should be rotated and moved to env only.
@@ -1720,7 +1721,7 @@ export default function Globe() {
             const activeMetrics = selectedMetricsRef.current;
             if (activeMetrics.length > 0 && fetchGlobalDataRef.current && createHeatmapRef.current) {
               const data = await fetchGlobalDataRef.current();
-              await createHeatmapRef.current(data, activeMetrics[0], Cesium, setSelectedCity);
+              await createHeatmapRef.current(data, activeMetrics[0], Cesium);
             }
           } catch (e) {
             console.warn('Heatmap rebuild after morph failed:', e);
@@ -1729,7 +1730,7 @@ export default function Globe() {
       } catch (_) {}
     };
 
-    const timeoutId = setTimeout(() => {
+    timeoutId = setTimeout(() => {
       initCesium().catch(console.error);
     }, 100);
 
@@ -1742,7 +1743,9 @@ export default function Globe() {
     window.addEventListener('resize', handleResize);
 
     return () => {
+      disposed = true;
       clearTimeout(timeoutId);
+      setViewerReady(false);
       window.removeEventListener('resize', handleResize);
       if (heatmapHandlerRef.current) {
         heatmapHandlerRef.current.destroy();
@@ -1769,7 +1772,7 @@ export default function Globe() {
     ;(async () => {
       try {
         const Cesium = await loadCesium();
-        if (!cancelled) await createHeatmap(cityData, selectedMetrics[0] || 'coverage', Cesium, setSelectedCity);
+        if (!cancelled) await createHeatmap(cityData, selectedMetrics[0] || 'coverage', Cesium);
       } catch (error) { console.error('Current cohort map unavailable:', error); }
       finally { if (!cancelled) setMapLoading(false); }
     })();
@@ -1779,7 +1782,7 @@ export default function Globe() {
   // Zoom to the selected city (video markers are handled by the effect below,
   // driven by the shared FilterContext.cityVideos fetch).
   useEffect(() => {
-    if (!viewerRef.current || !selectedCity) return;
+    if (!viewerReady || !viewerRef.current || !selectedCity) return;
 
     let cancelled = false;
     (async () => {
@@ -1790,7 +1793,7 @@ export default function Globe() {
     return () => {
       cancelled = true;
     };
-  }, [selectedCity, zoomToCity]);
+  }, [viewerReady, selectedCity, zoomToCity]);
 
   // Paint video markers whenever the shared city-videos data changes.
   // Context sets cityVideos = [] when no city is selected, and
@@ -1799,7 +1802,7 @@ export default function Globe() {
   // into the entities (hover text + the routes' invisible hit band) and cannot be flipped
   // in place. Only the selected city's videos are painted, so the rebuild is cheap.
   useEffect(() => {
-    if (!viewerRef.current) return;
+    if (!viewerReady || !viewerRef.current) return;
 
     let cancelled = false;
     (async () => {
@@ -1810,7 +1813,7 @@ export default function Globe() {
     return () => {
       cancelled = true;
     };
-  }, [cityVideos, createVideoMarkers, overlaysClickable]);
+  }, [viewerReady, cityVideos, createVideoMarkers, overlaysClickable]);
 
   // Overlay visibility toggles (routes / candidate dots / uncertainty + offset). Flips
   // `show` on the entities already in the datasource rather than re-running

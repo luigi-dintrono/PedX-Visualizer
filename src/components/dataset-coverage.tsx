@@ -1,7 +1,8 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useEffect } from "react"
 import { useFilter } from "@/contexts/FilterContext"
+import { useApi } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 
@@ -22,28 +23,14 @@ interface Coverage {
 
 export function DatasetCoverage() {
   const { cityData, loading, granularFilters, refreshData } = useFilter()
-  const [coverage, setCoverage] = useState<Coverage | null>(null)
-  const [error, setError] = useState(false)
-  const [reload, setReload] = useState(0)
+  const { data: coverage, error, mutate } = useApi<Coverage>('/api/status')
   const cohortReleaseKey = [...new Set(cityData.flatMap(city => {
     const releases = (city as unknown as { dataset_release_ids?: unknown }).dataset_release_ids
     return Array.isArray(releases) ? releases.map(String) : []
   }))].sort().join(',')
 
-  useEffect(() => {
-    const controller = new AbortController()
-    fetch('/api/status', { signal: controller.signal })
-      .then(async response => {
-        const result = await response.json()
-        if (!response.ok || !result.success) throw new Error('Coverage unavailable')
-        if (!controller.signal.aborted) {
-          setCoverage(result.data)
-          setError(false)
-        }
-      })
-      .catch(() => { if (!controller.signal.aborted) setError(true) })
-    return () => controller.abort()
-  }, [reload, cohortReleaseKey])
+  // The city list can reveal a newly published release; read its coverage again.
+  useEffect(() => { void mutate() }, [cohortReleaseKey, mutate])
 
   const experimental = granularFilters.includeExperimental
   const archive = coverage?.coverageScope === 'audit_archive'
@@ -63,7 +50,7 @@ export function DatasetCoverage() {
       {error ? (
         <div role="status" className="flex flex-wrap items-center justify-between gap-2">
           <p className="max-w-xl text-muted-foreground">Coverage is unavailable. A verified dataset release may still need to be configured.</p>
-          <Button size="sm" variant="outline" onClick={() => { setReload(value => value + 1); refreshData() }}>Retry</Button>
+          <Button size="sm" variant="outline" onClick={() => { void mutate(); refreshData() }}>Retry</Button>
         </div>
       ) : !coverage ? (
         <p className="text-muted-foreground" role="status">Checking release and observation coverage…</p>
