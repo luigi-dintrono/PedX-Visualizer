@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getCohortCities } from '@/lib/cohort';
 import { cohortInsights } from '@/lib/cohort-insights';
+import { errorResponse } from '@/lib/http';
 export async function GET(request: NextRequest) {
   try {
     const search = new URL(request.url).searchParams;
@@ -11,5 +12,5 @@ export async function GET(request: NextRequest) {
       return insight ? [{ city_id: row.id, city: row.city, country: row.country, continent: row.continent, insight_text: insight.text, insight_category: insight.category, relevance_score: insight.relevance_score, data_confidence: insight.data_confidence }] : [];
     }).slice(0, limit);
     return NextResponse.json({ success: true, data, count: data.length, metadata: { scope: cohort.scope } });
-  } catch (error) { console.error(error); return NextResponse.json({ success: false, error: 'Sample insights unavailable' }, { status: 503 }); }
+  } catch (error) { return errorResponse(error, 'Sample insights unavailable'); }
 }

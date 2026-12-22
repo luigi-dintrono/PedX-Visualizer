@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getCohortCities } from '@/lib/cohort';
 import { METRICS, finite } from '@/lib/metrics';
-import { READ_CACHE_HEADERS } from '@/lib/http';
+import { READ_CACHE_HEADERS, errorResponse } from '@/lib/http';
 export async function GET(request: NextRequest, { params }: { params: Promise<{ metric: string }> }) {
   const { metric } = await params;
   const definition = METRICS[metric];
@@ -34,5 +34,5 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       global: { value: baseline, totalCities: cities.length, totalVideos: eligible.reduce((n, row) => n + Number(row.total_videos), 0), totalPedestrians: eligible.reduce((n, row) => n + Number(row.total_pedestrians), 0) },
       cities, scope: cohort.scope, experimental: cohort.experimental, estimator: 'pooled_known_flags', intervalStatus: cohort.intervalStatus
     } }, { headers: READ_CACHE_HEADERS });
-  } catch (error) { console.error(error); return NextResponse.json({ success: false, error: 'Metric unavailable for this cohort.' }, { status: 503 }); }
+  } catch (error) { return errorResponse(error, 'Metric unavailable for this cohort.'); }
 }

@@ -1,8 +1,9 @@
 "use client"
 
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react'
-import { CityGlobeData, CityVideo, MetricInsight } from '@/types/database'
+import React, { createContext, useContext, useState, useCallback, useMemo } from 'react'
+import { CityGlobeData, CityVideo } from '@/types/database'
 import { filterParams } from '@/lib/filter-params'
+import { useApi } from '@/lib/api'
 
 export interface GranularFilters {
   includeExperimental: boolean
@@ -65,9 +66,9 @@ interface FilterState {
   selectedMetrics: string[]
   granularFilters: GranularFilters
   cityData: CityGlobeData[]
-  metricData: MetricInsight[]
   filteredCityData: CityGlobeData | null
-  filteredMetricData: MetricInsight | null
+  // Serialized filters and metric; every cohort request carries exactly this.
+  cohortQuery: string
   // Videos of the selected city — fetched ONCE here and shared by the Globe (markers)
   // and InfoSidebar (list), which previously each issued their own request.
   cityVideos: CityVideo[]
@@ -81,11 +82,14 @@ interface FilterContextType extends FilterState {
   setGranularFilters: (filters: GranularFilters) => void
   updateGranularFilter: <K extends keyof GranularFilters>(key: K, value: GranularFilters[K]) => void
   resetGranularFilters: () => void
-  applyFilters: () => void
   refreshData: () => void
 }
 
 const FilterContext = createContext<FilterContextType | undefined>(undefined)
+
+// Stable, so "no data yet" does not look like a change to effects that depend on it.
+const NO_CITIES: CityGlobeData[] = []
+const NO_VIDEOS: CityVideo[] = []
 
 const DEFAULT_GRANULAR_FILTERS: GranularFilters = {
   includeExperimental: false,
@@ -136,75 +140,18 @@ export function FilterProvider({ children }: { children: React.ReactNode }) {
   const [selectedCity, setSelectedCity] = useState<string | null>(null)
   const [selectedMetrics, setSelectedMetrics] = useState<string[]>([])
   const [granularFilters, setGranularFilters] = useState<GranularFilters>(DEFAULT_GRANULAR_FILTERS)
-  const [cityResult, setCityResult] = useState<{ query: string; rows: CityGlobeData[] }>({ query: '', rows: [] })
-  const [metricData, setMetricData] = useState<MetricInsight[]>([])
-  const filteredMetricData = useMemo(() => metricData.find(metric => metric.metric_type === selectedMetrics[0]) || null, [metricData, selectedMetrics])
-  const [videoResult, setVideoResult] = useState<{ city: string | null; query: string; rows: CityVideo[] }>({ city: null, query: '', rows: [] })
-  const [loadingState, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
   const cohortQuery = useMemo(() => filterParams(granularFilters, selectedMetrics[0]).toString(), [granularFilters, selectedMetrics])
-  const cityData = useMemo(() => cityResult.query === cohortQuery ? cityResult.rows : [], [cityResult, cohortQuery])
-  const filteredCityData = useMemo(() => cityData.find(city => String(city.id) === selectedCity) || null, [cityData, selectedCity])
-  const loading = loadingState || cityResult.query !== cohortQuery
-  const cityVideos = useMemo(() => videoResult.city === selectedCity && videoResult.query === cohortQuery ? videoResult.rows : [], [videoResult, selectedCity, cohortQuery])
-  const citiesAbortRef = useRef<AbortController | null>(null)
-  const cityVideosAbortRef = useRef<AbortController | null>(null)
 
-  // One shared, abortable fetch of the selected city's videos. Selecting a new city
-  // aborts the in-flight request for the old one, so a slow response can never
-  // overwrite the newer city's videos.
-  useEffect(() => {
-    cityVideosAbortRef.current?.abort()
-    // Clear immediately on EVERY change so the previous city's videos never linger in
-    // the sidebar/globe while the new city's fetch is in flight.
-    setVideoResult({ city: selectedCity, query: cohortQuery, rows: [] })
-    if (!selectedCity) {
-      return
-    }
-    const ctrl = new AbortController()
-    cityVideosAbortRef.current = ctrl
-    ;(async () => {
-      try {
-        const response = await fetch(
-          `/api/cities/${encodeURIComponent(selectedCity)}/videos?limit=100&${cohortQuery}`,
-          { signal: ctrl.signal }
-        )
-        const result = await response.json()
-        if (!ctrl.signal.aborted) {
-          setVideoResult({ city: selectedCity, query: cohortQuery, rows: result.success ? result.data : [] })
-        }
-      } catch (error: any) {
-        if (error?.name !== 'AbortError') {
-          console.error('Error fetching city videos:', error)
-          setVideoResult({ city: selectedCity, query: cohortQuery, rows: [] })
-        }
-      }
-    })()
-    return () => ctrl.abort()
-  }, [selectedCity, cohortQuery])
+  const { data: cities, error: citiesError, isLoading: loading, mutate } = useApi<CityGlobeData[]>(`/api/cities?${cohortQuery}`)
+  const cityData = cities ?? NO_CITIES
+  const error = citiesError?.message ?? null
+  const filteredCityData = useMemo(() => cityData.find(city => String(city.id) === selectedCity) || null, [cityData, selectedCity])
+  const { data: videos } = useApi<CityVideo[]>(selectedCity && `/api/cities/${encodeURIComponent(selectedCity)}/videos?limit=100&${cohortQuery}`)
+  const cityVideos = videos ?? NO_VIDEOS
 
   // Stable callbacks so the memoized context value below only changes when actual
-  // state changes — otherwise every provider render re-rendered every consumer
-  // (FilterSidebar, InfoSidebar, Globe, MainContent) on each slider tick.
-  const refreshData = useCallback(async () => {
-    citiesAbortRef.current?.abort()
-    const controller = new AbortController()
-    citiesAbortRef.current = controller
-    setLoading(true)
-    setError(null)
-    setCityResult({ query: cohortQuery, rows: [] })
-    try {
-      const response = await fetch(`/api/cities?${cohortQuery}`, { signal: controller.signal })
-      const result = await response.json()
-      if (!response.ok || !result.success) throw new Error(result.error || 'Dataset unavailable')
-      if (!controller.signal.aborted) setCityResult({ query: cohortQuery, rows: result.data })
-      setMetricData([])
-    } catch (failure) {
-      if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : 'Dataset unavailable')
-    } finally {
-      if (!controller.signal.aborted) setLoading(false)
-    }
-  }, [cohortQuery])
+  // state changes — otherwise every provider render re-rendered every consumer.
+  const refreshData = useCallback(() => { void mutate() }, [mutate])
 
   const updateGranularFilter = useCallback(<K extends keyof GranularFilters>(key: K, value: GranularFilters[K]) => {
     setGranularFilters(prev => ({ ...prev, [key]: value }))
@@ -214,20 +161,13 @@ export function FilterProvider({ children }: { children: React.ReactNode }) {
     setGranularFilters(DEFAULT_GRANULAR_FILTERS)
   }, [])
 
-  const applyFilters = useCallback(() => { refreshData() }, [refreshData])
-  useEffect(() => {
-    refreshData()
-    return () => citiesAbortRef.current?.abort()
-  }, [refreshData])
-
   const value: FilterContextType = useMemo(() => ({
     selectedCity,
     selectedMetrics,
     granularFilters,
     cityData,
-    metricData,
     filteredCityData,
-    filteredMetricData,
+    cohortQuery,
     cityVideos,
     loading,
     setSelectedCity,
@@ -235,7 +175,6 @@ export function FilterProvider({ children }: { children: React.ReactNode }) {
     setGranularFilters,
     updateGranularFilter,
     resetGranularFilters,
-    applyFilters,
     refreshData,
     error,
   }), [
@@ -243,14 +182,12 @@ export function FilterProvider({ children }: { children: React.ReactNode }) {
     selectedMetrics,
     granularFilters,
     cityData,
-    metricData,
     filteredCityData,
-    filteredMetricData,
+    cohortQuery,
     cityVideos,
     loading,
     updateGranularFilter,
     resetGranularFilters,
-    applyFilters,
     refreshData,
     error,
   ])

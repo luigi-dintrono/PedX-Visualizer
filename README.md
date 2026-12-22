@@ -186,7 +186,7 @@ make stop && make dev
 npm install
 ```
 
-This will automatically run the postinstall script to copy Cesium assets to `/public/cesium`.
+This also copies Cesium from `node_modules` to `/public/cesium`. The copy is generated, not committed, and is refreshed before every `npm run dev` and `npm run build`.
 
 ### 2. Setup Environment Variables
 
@@ -458,7 +458,7 @@ pedx-visualizer/
 ├── public/
 │   └── cesium/               # Cesium static assets (auto-generated)
 ├── scripts/
-│   ├── copy-cesium-assets.js # Postinstall script
+│   ├── copy-cesium-assets.js # Copies Cesium before dev and build
 │   ├── setup-database.js     # Database setup script
 │   └── aggregate-csv-data.js # CSV data aggregation script
 ├── summary_data/             # CSV data files for aggregation
@@ -574,7 +574,7 @@ If you encounter issues:
    - Test API endpoints directly: `/api/cities`, `/api/insights/metrics`
 
 4. **Assets not found**: 
-   - Run `npm install` again to trigger the postinstall script
+   - Run `node scripts/copy-cesium-assets.js`
    - Check that `/public/cesium` directory exists with assets
 
 5. **Build errors**: 

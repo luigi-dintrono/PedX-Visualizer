@@ -1,6 +1,5 @@
 "use client"
 
-import { filterParams } from '@/lib/filter-params'
 import { displayValue, comparableValue, METRICS } from '@/lib/metrics'
 
 import {
@@ -24,13 +23,14 @@ import {
   Gauge,
   LineChart
 } from "lucide-react"
-import { useState, useEffect, useRef, useMemo } from "react"
+import { useState } from "react"
 
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { ListItem } from "@/components/ui/list-item"
 import { Button } from "@/components/ui/button"
 import { useFilter } from "@/contexts/FilterContext"
+import { useApi } from "@/lib/api"
 import { CityInsight, MeasuredBehavior } from "@/types/database"
 import {
   Drawer,
@@ -144,236 +144,87 @@ interface TemporalMetricData {
   };
 }
 
+// No comparison and no difference both stay neutral.
+function deltaColor(delta: number | null, lowerIsBetter: boolean) {
+  if (!delta) return 'text-muted-foreground'
+  return delta < 0 === lowerIsBetter ? 'text-green-600' : 'text-red-600'
+}
+
+interface GlobalInsights {
+  crossing_speed: number | null;
+  // MEASURED walking speed (dense video tracking) — null until any video has
+  // been through the dense-tracking pass; never coerced to 0.
+  measured_walking_speed: number | null;
+  crossing_time: number | null;
+  risky_crossing_rate: number | null;
+  run_red_light_rate: number | null;
+  crosswalk_usage_rate: number | null;
+  phone_usage_rate: number | null;
+  avg_pedestrian_age: number | null;
+}
+
+interface CityDetails {
+  rankings: {
+    crossing_speed: { rank: number | null; total_cities: number | null };
+    risky_crossing: { rank: number | null; total_cities: number | null };
+    run_red_light: { rank: number | null; total_cities: number | null };
+    // Sparse MEASURED metric: rank only among cities with dense-tracked videos
+    measured_walking_speed: { rank: number | null; total_cities: number | null };
+  };
+  environment: {
+    weather: Array<{ type: string; percentage: number }>;
+    daytime: Array<{ type: string; percentage: number }>;
+  };
+  demographics: {
+    gender: Array<{ type: string; percentage: number }>;
+    age: Array<{ group: string; risky_rate: number | null; risky_n: number; red_light_rate: number | null }>;
+  };
+  vehicles: Array<{ type: string; percentage: number }>;
+  risk_factors: Array<{ factor: string; risk_increase: number; sample_size: number }>;
+  avg_pedestrian_age: number | null;
+  // Per-city insight texts, served here since the bulk /api/cities list no longer carries them
+  insights?: CityInsight[] | null;
+  // PedX-Insight measured behaviour. Every group is null when the module that produces it
+  // never ran for this city, which the UI renders as absent rather than as zero.
+  measured_behavior?: MeasuredBehavior | null;
+}
+
+// Analysis-history endpoint for each city card.
+const HISTORY_METRICS: Record<string, string> = {
+  'Crossing Speed': 'crossing-speed',
+  'Measured Walking Speed': 'measured-walking-speed',
+  'Reference Crossing Time': 'crossing-time',
+  'Risky Crossing': 'risky-crossing',
+  'Red Light Rate': 'red-light',
+  'Crosswalk Usage': 'crosswalk-usage',
+}
+
 export function InfoSidebar() {
   // cityVideos comes from the context's single shared fetch (also used by the Globe's markers)
-  const { filteredCityData, selectedCity, setSelectedCity, cityVideos, selectedMetrics, granularFilters, loading: cohortLoading, error: cohortError } = useFilter()
-  const cohortQuery = useMemo(() => filterParams(granularFilters, selectedMetrics[0]).toString(), [granularFilters, selectedMetrics])
-  const metricAbortRef = useRef<AbortController | null>(null)
-  const relationshipAbortRef = useRef<AbortController | null>(null)
-  const baselineAbortRef = useRef<AbortController | null>(null)
-  const topAbortRef = useRef<AbortController | null>(null)
-  const temporalAbortRef = useRef<AbortController | null>(null)
-  const [metricError, setMetricError] = useState<string | null>(null)
-  const [topInsights, setTopInsights] = useState<TopInsight[]>([])
-  const [metricData, setMetricData] = useState<MetricData | null>(null)
-  const [metricRelationships, setMetricRelationships] = useState<MetricRelationship[]>([])
-  const [relationshipNotice, setRelationshipNotice] = useState('Statistical evidence is loading.')
-  const [loading, setLoading] = useState(false)
-  const [metricLoading, setMetricLoading] = useState(false)
-  const [temporalData, setTemporalData] = useState<TemporalMetricData | null>(null)
-  const [selectedMetricForChart, setSelectedMetricForChart] = useState<string | null>(null)
-  const [temporalLoading, setTemporalLoading] = useState(false)
-  const [drawerOpen, setDrawerOpen] = useState(false)
-  const [globalInsights, setGlobalInsights] = useState<{
-    crossing_speed: number | null;
-    // MEASURED walking speed (dense video tracking) — null until any video has
-    // been through the dense-tracking pass; never coerced to 0.
-    measured_walking_speed: number | null;
-    videos_with_measured_speed?: number;
-    crossing_time: number | null;
-    risky_crossing_rate: number | null;
-    run_red_light_rate: number | null;
-    crosswalk_usage_rate: number | null;
-    phone_usage_rate: number | null;
-    avg_pedestrian_age: number | null;
-  } | null>(null)
-  const [cityDetails, setCityDetails] = useState<{
-    rankings: {
-      crossing_speed: { rank: number | null; total_cities: number | null };
-      risky_crossing: { rank: number | null; total_cities: number | null };
-      run_red_light: { rank: number | null; total_cities: number | null };
-      // Sparse MEASURED metric: rank only among cities with dense-tracked videos
-      measured_walking_speed: { rank: number | null; total_cities: number | null };
-    };
-    environment: {
-      weather: Array<{ type: string; percentage: number }>;
-      daytime: Array<{ type: string; percentage: number }>;
-    };
-    demographics: {
-      gender: Array<{ type: string; percentage: number }>;
-      age: Array<{ group: string; risky_rate: number | null; risky_n: number; red_light_rate: number | null }>;
-    };
-    vehicles: Array<{ type: string; percentage: number }>;
-    risk_factors: Array<{ factor: string; risk_increase: number; sample_size: number }>;
-    avg_pedestrian_age: number | null;
-    // Per-city insight texts, served here since the bulk /api/cities list no longer carries them
-    insights?: CityInsight[] | null;
-    // PedX-Insight measured behaviour. Every group is null when the module that produces it
-    // never ran for this city, which the UI renders as absent rather than as zero.
-    measured_behavior?: MeasuredBehavior | null;
-  } | null>(null)
-  const [cityDetailsLoading, setCityDetailsLoading] = useState(false)
-  const cityDetailsAbortRef = useRef<AbortController | null>(null)
+  const { filteredCityData, selectedCity, setSelectedCity, cityVideos, selectedMetrics, granularFilters, cohortQuery, loading: cohortLoading, error: cohortError } = useFilter()
+  const metric = selectedCity ? undefined : selectedMetrics[0]
+  const cityPath = selectedCity && `/api/cities/${encodeURIComponent(selectedCity)}`
 
-  // Per-city insight texts: served by the details fetch (the bulk /api/cities list no
-  // longer carries the heavy insights JSONB); filteredCityData is the legacy fallback.
+  const { data: globalInsights } = useApi<GlobalInsights>(`/api/insights/global?${cohortQuery}`)
+  const { data: topInsights = [], isLoading: loading } = useApi<TopInsight[]>(!selectedCity && !metric ? `/api/insights/top?limit=5&${cohortQuery}` : null)
+  const { data: metricData, error: metricError, mutate: retryMetric } = useApi<MetricData>(metric ? `/api/metrics/${metric}?${cohortQuery}` : null)
+  const { data: relationshipData, error: relationshipError } = useApi<{ relationships: MetricRelationship[]; notice?: string }>(metric ? `/api/metrics/${metric}/relationships?${cohortQuery}` : null)
+  const { data: cityDetails, isLoading: cityDetailsLoading } = useApi<CityDetails>(cityPath && `${cityPath}/details?${cohortQuery}`)
+  const metricRelationships = relationshipData?.relationships ?? []
+  const relationshipNotice = relationshipError ? 'Statistical evidence could not be loaded.'
+    : relationshipData ? relationshipData.notice : 'Statistical evidence is loading.'
   const cityInsights = cityDetails?.insights ?? null
 
-  // Fetch global insights once on mount
-  useEffect(() => {
-    fetchGlobalInsights()
-  }, [cohortQuery])
-
-  // Fetch top insights for Empty mode
-  useEffect(() => {
-    temporalAbortRef.current?.abort()
-    setTemporalData(null)
-    setDrawerOpen(false)
-    if (!selectedCity && selectedMetrics.length === 0) {
-      fetchTopInsights()
-      setMetricData(null)
-      setMetricRelationships([])
-    } else if (!selectedCity && selectedMetrics.length > 0) {
-      // Fetch metric data
-      fetchMetricData(selectedMetrics[0])
-      fetchMetricRelationships(selectedMetrics[0])
-    } else if (selectedCity) {
-      // (city videos arrive via FilterContext.cityVideos — one shared fetch)
-      fetchCityDetails(selectedCity)
-      setMetricData(null)
-      setMetricRelationships([])
-    }
-  }, [selectedCity, selectedMetrics, cohortQuery])
-
-  const fetchGlobalInsights = async () => {
-    baselineAbortRef.current?.abort()
-    const controller = new AbortController()
-    baselineAbortRef.current = controller
-    setGlobalInsights(null)
-    try {
-      const response = await fetch(`/api/insights/global?${cohortQuery}`, { signal: controller.signal })
-      const result = await response.json()
-      if (result.success) {
-        if (!controller.signal.aborted) setGlobalInsights(result.data)
-      }
-    } catch (error) {
-      if (!controller.signal.aborted) console.error('Error fetching global insights:', error)
-    }
-  }
-
-  const fetchTopInsights = async () => {
-    topAbortRef.current?.abort()
-    const controller = new AbortController()
-    topAbortRef.current = controller
-    setTopInsights([])
-    setLoading(true)
-    try {
-      const response = await fetch(`/api/insights/top?limit=5&${cohortQuery}`, { signal: controller.signal })
-      const result = await response.json()
-      if (result.success) {
-        if (!controller.signal.aborted) setTopInsights(result.data)
-      }
-    } catch (error) {
-      if (!controller.signal.aborted) console.error('Error fetching top insights:', error)
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const fetchCityDetails = async (city: string) => {
-    // Abort a superseded in-flight request and clear the PREVIOUS city's details right
-    // away — otherwise switching cities briefly showed the old city's rankings/insights,
-    // and a slow old response could land after (and overwrite) the new city's data.
-    cityDetailsAbortRef.current?.abort()
-    const ctrl = new AbortController()
-    cityDetailsAbortRef.current = ctrl
-    setCityDetails(null)
-    setCityDetailsLoading(true)
-    try {
-      const response = await fetch(`/api/cities/${encodeURIComponent(city)}/details?${cohortQuery}`, { signal: ctrl.signal })
-      const result = await response.json()
-      if (ctrl.signal.aborted) return
-      if (result.success && result.data) {
-        setCityDetails(result.data)
-      } else {
-        console.warn('City details API returned unsuccessful or no data:', result)
-        setCityDetails(null)
-      }
-    } catch (error: any) {
-      if (error?.name === 'AbortError') return
-      console.error('Error fetching city details:', error)
-      setCityDetails(null)
-    } finally {
-      if (!ctrl.signal.aborted) setCityDetailsLoading(false)
-    }
-  }
-
-  const fetchMetricData = async (metric: string) => {
-    metricAbortRef.current?.abort()
-    const controller = new AbortController()
-    metricAbortRef.current = controller
-    setMetricData(null)
-    setMetricError(null)
-    setMetricLoading(true)
-    try {
-      const response = await fetch(`/api/metrics/${metric}?${cohortQuery}`, { signal: controller.signal })
-      const result = await response.json()
-      if (!response.ok || !result.success) throw new Error(result.error || 'Metric evidence unavailable')
-      if (result.success) {
-        if (!controller.signal.aborted) setMetricData(result.data)
-      }
-    } catch (error) {
-      if (!controller.signal.aborted) { console.error('Error fetching metric data:', error); setMetricData(null); setMetricError('Metric evidence could not be loaded. Check the dataset release and retry.') }
-    } finally {
-      if (!controller.signal.aborted) setMetricLoading(false)
-    }
-  }
-
-  const fetchMetricRelationships = async (metric: string) => {
-    relationshipAbortRef.current?.abort()
-    const controller = new AbortController()
-    relationshipAbortRef.current = controller
-    setMetricRelationships([])
-    try {
-      const response = await fetch(`/api/metrics/${metric}/relationships?${cohortQuery}`, { signal: controller.signal })
-      const result = await response.json()
-      if (result.success) {
-        if (!controller.signal.aborted) { setMetricRelationships(result.data.relationships); setRelationshipNotice(result.data.notice || '') }
-      }
-    } catch (error) {
-      if (!controller.signal.aborted) { console.error('Error fetching metric relationships:', error); setMetricRelationships([]) }
-    }
-  }
-
-  const fetchTemporalData = async (metric: string, city: string) => {
-    temporalAbortRef.current?.abort()
-    const controller = new AbortController()
-    temporalAbortRef.current = controller
-    setTemporalData(null)
-    setTemporalLoading(true)
-    try {
-      // Map metric display names to API keys
-      const metricMap: { [key: string]: string } = {
-        'Crossing Speed': 'crossing-speed',
-        'Measured Walking Speed': 'measured-walking-speed',
-        'Reference Crossing Time': 'crossing-time',
-        'Risky Crossing': 'risky-crossing',
-        'Red Light Rate': 'red-light',
-        'Crosswalk Usage': 'crosswalk-usage'
-      }
-
-      const metricKey = metricMap[metric] || metric.toLowerCase().replace(/\s+/g, '-')
-      const response = await fetch(
-        `/api/cities/${encodeURIComponent(city)}/metrics/${metricKey}/temporal?months=6&${cohortQuery}`, { signal: controller.signal }
-      )
-      const result = await response.json()
-      if (result.success) {
-        if (!controller.signal.aborted) setTemporalData(result.data)
-      } else {
-        setTemporalData(null)
-      }
-    } catch (error) {
-      if (!controller.signal.aborted) { console.error('Error fetching temporal data:', error); setTemporalData(null) }
-    } finally {
-      if (!controller.signal.aborted) setTemporalLoading(false)
-    }
-  }
+  // The drawer belongs to the city and cohort it was opened for, so changing either closes it.
+  const chartScope = `${selectedCity}?${cohortQuery}`
+  const [chart, setChart] = useState<{ metric: string; scope: string } | null>(null)
+  const drawerOpen = chart?.scope === chartScope
+  const selectedMetricForChart = chart?.metric
+  const { data: temporalData, isLoading: temporalLoading } = useApi<TemporalMetricData>(
+    drawerOpen && cityPath && chart ? `${cityPath}/metrics/${HISTORY_METRICS[chart.metric]}/temporal?months=6&${cohortQuery}` : null)
 
   const handleMetricCardClick = (metricName: string) => {
-    if (!selectedCity) return
-    setSelectedMetricForChart(metricName)
-    setDrawerOpen(true)
-    fetchTemporalData(metricName, selectedCity)
+    if (selectedCity) setChart({ metric: metricName, scope: chartScope })
   }
 
   const rateValue = (metric: string) => comparableValue(filteredCityData as unknown as Record<string, unknown> | null, metric)
@@ -392,10 +243,10 @@ export function InfoSidebar() {
     return `n=${n} known observations; confidence interval unavailable for this cohort and release`
   }
 
-  const formatNumber = (value: string | number | null | undefined, decimals: number = 2): string => {
+  const formatNumber = (value: string | number | null | undefined, decimals: number = 2, unit = ''): string => {
     if (value === null || value === undefined) return 'N/A'
     const num = typeof value === 'string' ? Number(value) : value
-    return isNaN(num) ? 'N/A' : num.toFixed(decimals)
+    return isNaN(num) ? 'N/A' : num.toFixed(decimals) + unit
   }
 
   // Calculate percentage difference vs global for a metric
@@ -403,36 +254,24 @@ export function InfoSidebar() {
     cityValue: string | number | null | undefined,
     globalValue: number | null | undefined,
     metricType: 'rate' | 'speed' | 'time' = 'rate'
-  ): { delta: number | null; formatted: string; color: string } => {
+  ): { delta: number | null; formatted: string } => {
     // Only bail when values are genuinely missing/non-numeric, or when the global
     // baseline is 0 (division undefined). A valid city value of 0 must NOT be dropped
     // by a truthiness check.
     const cityNum = typeof cityValue === 'string' ? parseFloat(cityValue) : cityValue
     if (cityNum == null || isNaN(cityNum) || globalValue == null || globalValue === 0) {
-      return { delta: null, formatted: 'N/A', color: 'text-muted-foreground' }
+      return { delta: null, formatted: 'N/A' }
     }
 
-    // Normalize values: if city value is < 1 and metricType is rate, it's a ratio (0-1), convert to percentage
-    let cityNormalized = cityNum
-    const globalNormalized = globalValue
-
-    if (metricType === 'rate') {
-      // If city value is less than 1, it's likely a ratio, convert to percentage
-      if (Number.isFinite(cityNum)) {
-        cityNormalized = cityNum * 100
-      }
-      // Global value is already in percentage form (from API conversion)
-    }
+    // Rates arrive as a fraction for the city and as a percentage for the baseline.
+    const cityNormalized = metricType === 'rate' ? cityNum * 100 : cityNum
 
     // Calculate percentage difference
-    const delta = ((cityNormalized - globalNormalized) / globalNormalized) * 100
+    const delta = ((cityNormalized - globalValue) / globalValue) * 100
 
     const formatted = `${delta >= 0 ? '+' : ''}${delta.toFixed(1)}%`
 
-    // Color will be determined by the calling function based on metric semantics
-    const color = 'text-muted-foreground' // Default, will be overridden
-
-    return { delta, formatted, color }
+    return { delta, formatted }
   }
 
   // Helper to get delta for specific metrics with proper color coding
@@ -475,34 +314,8 @@ export function InfoSidebar() {
 
     const result = calculateDeltaVsGlobal(cityValue, globalValue, metricType)
 
-    // Override color based on metric semantics
-    if (metricKey === 'risky_crossing_rate' || metricKey === 'run_red_light_rate') {
-      // Lower is better - green for negative delta, red for positive
-      return {
-        formatted: result.formatted,
-        color: result.delta !== null && result.delta < 0 ? 'text-green-600' : 'text-red-600'
-      }
-    } else if (metricKey === 'crosswalk_usage_rate') {
-      // Higher is better - green for positive delta, red for negative
-      return {
-        formatted: result.formatted,
-        color: result.delta !== null && result.delta > 0 ? 'text-green-600' : 'text-red-600'
-      }
-    } else if (metricKey === 'crossing_speed' || metricKey === 'measured_walking_speed') {
-      // Higher speed might be better (more efficient) - green for positive, red for negative
-      return {
-        formatted: result.formatted,
-        color: result.delta !== null && result.delta > 0 ? 'text-green-600' : 'text-red-600'
-      }
-    } else if (metricKey === 'crossing_time') {
-      // Lower time is better - green for negative delta, red for positive
-      return {
-        formatted: result.formatted,
-        color: result.delta !== null && result.delta < 0 ? 'text-green-600' : 'text-red-600'
-      }
-    }
-
-    return { formatted: result.formatted, color: result.color }
+    const lowerIsBetter = ['risky_crossing_rate', 'run_red_light_rate', 'crossing_time'].includes(metricKey)
+    return { formatted: result.formatted, color: deltaColor(result.delta, lowerIsBetter) }
   }
 
   const getCountryEmoji = (country: string): string => {
@@ -701,7 +514,6 @@ export function InfoSidebar() {
 
   const handleInsightClick = (city: string) => {
     setSelectedCity(city)
-    // The useEffect in FilterContext will automatically apply filters
   }
 
   const getCategoryIcon = (category: string) => {
@@ -718,12 +530,12 @@ export function InfoSidebar() {
 
   // Metric Mode (metric selected, no city selected)
   if (!selectedCity && selectedMetrics.length > 0) {
-    if (metricLoading || !metricData) {
+    if (!metricData) {
       return (
         <div className="h-full w-full border-l bg-background flex items-center justify-center">
           <div className="text-center">
-            <div className="text-sm text-muted-foreground">{metricError || 'Loading metric data...'}</div>
-            {metricError && <Button variant="outline" size="sm" className="mt-3" onClick={() => fetchMetricData(selectedMetrics[0])}>Retry</Button>}
+            <div className="text-sm text-muted-foreground">{metricError ? 'Metric evidence could not be loaded. Check the dataset release and retry.' : 'Loading metric data...'}</div>
+            {metricError && <Button variant="outline" size="sm" className="mt-3" onClick={() => retryMetric()}>Retry</Button>}
           </div>
         </div>
       )
@@ -818,11 +630,11 @@ export function InfoSidebar() {
                               {city.value.toFixed(2)} {metricData.metric.unit}
                             </span>
                             {city.deltaVsGlobal !== null && (
-                              <span className={city.deltaVsGlobal > 0 ? 'text-red-600' : 'text-green-600'}>
+                              <span className="text-muted-foreground">
                                 {city.deltaVsGlobal > 0 ? '↑' : '↓'} {Math.abs(city.deltaVsGlobal).toFixed(1)}% vs global
                               </span>
                             )}
-                            <span>{city.videoCount} videos</span>
+                            <span>{city.videoCount} {city.videoCount === 1 ? 'video' : 'videos'}</span>
                           </div>
                           {city.estimate && (
                             // One video is one place, one time, one camera, so a single-video
@@ -892,7 +704,7 @@ export function InfoSidebar() {
                     <span className="text-primary mt-1">•</span>
                     <span>
                       <strong>{metricData.cities[0]?.city || 'No eligible city'}</strong> appears first in this descriptive ordering at {metricData.cities[0]?.value.toFixed(2)} {metricData.metric.unit},
-                      {metricData.cities[0]?.deltaVsGlobal && metricData.cities[0].deltaVsGlobal > 0 ? ' above' : ' below'} the global average
+                      {metricData.cities[0].deltaVsGlobal ? `${metricData.cities[0].deltaVsGlobal > 0 ? ' above' : ' below'} the global average` : ' level with the global average'}
                       {metricData.cities[0]?.estimate
                         ? ` (95% interval ${metricData.cities[0].estimate.low.toFixed(0)}–${metricData.cities[0].estimate.high.toFixed(0)}${metricData.metric.unit}, from ${metricData.cities[0].estimate.videos ?? '?'} video${metricData.cities[0].estimate.videos === 1 ? '' : 's'}).`
                         : '.'}
@@ -1126,7 +938,7 @@ export function InfoSidebar() {
             <div className="flex items-center gap-4 text-sm text-muted-foreground">
               <div className="flex items-center gap-1">
                 <Eye className="w-4 h-4" />
-                {filteredCityData.total_videos || 0} videos analyzed
+                {filteredCityData.total_videos || 0} {Number(filteredCityData.total_videos) === 1 ? 'video' : 'videos'} analyzed
               </div>
               {/* "Pedestrians" was ambiguous: this number is the count of rows in the
                   pedestrians table (the denominator of every rate metric shown below), which
@@ -1156,7 +968,7 @@ export function InfoSidebar() {
                   </div>
                   <LineChart className="w-4 h-4 text-muted-foreground" />
                 </div>
-                <div className="text-lg font-bold">{formatNumber(filteredCityData.avg_crossing_speed, 2)} m/s</div>
+                <div className="text-lg font-bold">{formatNumber(filteredCityData.avg_crossing_speed, 2, ' m/s')}</div>
                 <div className={`text-xs ${getMetricDelta('crossing_speed', filteredCityData.avg_crossing_speed).color}`}>
                   {getMetricDelta('crossing_speed', filteredCityData.avg_crossing_speed).formatted} vs global
                 </div>
@@ -1190,12 +1002,12 @@ export function InfoSidebar() {
                 </div>
                 {filteredCityData.avg_measured_walking_speed != null ? (
                   <>
-                    <div className="text-lg font-bold">{formatNumber(filteredCityData.avg_measured_walking_speed, 2)} m/s</div>
+                    <div className="text-lg font-bold">{formatNumber(filteredCityData.avg_measured_walking_speed, 2, ' m/s')}</div>
                     <div className={`text-xs ${getMetricDelta('measured_walking_speed', filteredCityData.avg_measured_walking_speed).color}`}>
                       {getMetricDelta('measured_walking_speed', filteredCityData.avg_measured_walking_speed).formatted} vs global (measured)
                     </div>
                     <div className="text-xs text-muted-foreground mt-1">
-                      Measured from {Number(filteredCityData.measured_speed_video_count) || 0} video{Number(filteredCityData.measured_speed_video_count) === 1 ? '' : 's'}
+                      Measured from {Number(filteredCityData.measured_walking_ped_sample).toLocaleString()} tracked pedestrians
                     </div>
                   </>
                 ) : (
@@ -1221,7 +1033,7 @@ export function InfoSidebar() {
                   </div>
                   <LineChart className="w-4 h-4 text-muted-foreground" />
                 </div>
-                <div className="text-lg font-bold">{formatNumber(filteredCityData.avg_crossing_time, 1)}s</div>
+                <div className="text-lg font-bold">{formatNumber(filteredCityData.avg_crossing_time, 1, ' s')}</div>
                 <div className={`text-xs ${getMetricDelta('crossing_time', filteredCityData.avg_crossing_time).color}`}>
                   {getMetricDelta('crossing_time', filteredCityData.avg_crossing_time).formatted} vs global
                 </div>
@@ -1290,7 +1102,7 @@ export function InfoSidebar() {
           </div>
 
           {/* Temporal Data Drawer */}
-          <Drawer open={drawerOpen} onOpenChange={setDrawerOpen}>
+          <Drawer open={drawerOpen} onOpenChange={open => { if (!open) setChart(null) }}>
             <DrawerContent className="max-h-[85vh]">
               <DrawerHeader className="text-center sm:text-center">
                 <DrawerTitle className="text-center">
@@ -1698,7 +1510,7 @@ export function InfoSidebar() {
             </CardHeader>
             <CardContent className="space-y-2">
               <div className="text-sm text-muted-foreground mb-2">
-                {filteredCityData.total_videos || 0} videos {cityVideos.length > 0 ? '• Sample links:' : ''}
+                {filteredCityData.total_videos || 0} {Number(filteredCityData.total_videos) === 1 ? 'video' : 'videos'} {cityVideos.length > 0 ? '• Sample links:' : ''}
               </div>
               {cityVideos.length > 0 ? (
                 <div className="space-y-1">
@@ -1710,7 +1522,7 @@ export function InfoSidebar() {
                       className="h-auto p-2 justify-start text-left w-full"
                       onClick={() => window.open(`https://www.youtube.com/watch?v=${video.link}`, '_blank')}
                     >
-                      <ExternalLink className="w-3 h-3 mr-2 flex-shrink-0" />
+                      <ExternalLink className="w-3 h-3 mr-2 shrink-0" />
                       <span className="text-xs truncate">
                         Video {index + 1}: {video.video_name}
                       </span>

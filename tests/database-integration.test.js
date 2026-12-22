@@ -5,14 +5,13 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const vm = require('node:vm');
-const ts = require('typescript');
 const { PGlite } = require('@electric-sql/pglite');
 const metrics = require('../scripts/lib/metric-definitions');
 const { publishRelease, ANALYTICS_FILES } = require('../scripts/publish-release');
 const Aggregator = require('../scripts/aggregate-csv-data');
 const { importVideoCoordinates } = require('../scripts/import-video-coordinates');
 const { generateInsights } = require('../scripts/generate-city-insights');
+const { loadTs, loadCohort: cohortModule } = require('./support/load-ts');
 const ROOT = path.join(__dirname, '..');
 
 async function database(t) {
@@ -30,21 +29,6 @@ async function database(t) {
     return { ...result, rows: result.rows.map(row => Object.fromEntries(
       result.fields.map((field, index) => [field.name, row[index]]))) };
   }, engine };
-}
-
-function cohortModule(db) {
-  const filename = path.join(ROOT, 'src', 'lib', 'cohort.ts');
-  const compiled = { exports: {} };
-  const source = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  vm.runInNewContext(source, { module: compiled, exports: compiled.exports, URLSearchParams, console,
-    require: name => {
-      if (name === '@/lib/database') return { pool: db };
-      if (name === '@/lib/metrics') return metrics;
-      throw new Error(`Unexpected dependency: ${name}`);
-    } }, { filename });
-  return compiled.exports;
 }
 
 async function register(db, id, active) {
@@ -65,20 +49,6 @@ async function pedestrian(db, videoId, id, values) {
   const row = { video_id: videoId, track_id: id, ...values };
   const columns = Object.keys(row);
   await db.query(`INSERT INTO pedestrians(${columns.join(',')}) VALUES(${columns.map((_, index) => `$${index + 1}`).join(',')})`, Object.values(row));
-}
-
-function routeModule(relative, dependencies) {
-  const filename = path.join(ROOT, relative);
-  const compiled = { exports: {} };
-  const source = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  vm.runInNewContext(source, { module: compiled, exports: compiled.exports, URL, URLSearchParams, console,
-    require: name => {
-      if (Object.hasOwn(dependencies, name)) return dependencies[name];
-      throw new Error(`Unexpected dependency: ${name}`);
-    } }, { filename });
-  return compiled.exports;
 }
 
 test('video marker rates use filtered known flags and validity; road width counts only measured values', { timeout: 90000 }, async t => {
@@ -103,10 +73,10 @@ test('video marker rates use filtered known flags and validity; road width count
   assert.equal(widths.road_width_sample, 1, 'null and invalid width readings cannot inflate support');
   assert.equal(metrics.comparableValue(widths, 'road_width'), null);
 
-  const api = routeModule('src/app/api/cities/[city]/videos/route.ts', {
+  const api = loadTs('src/app/api/cities/[city]/videos/route.ts', {
     'next/server': { NextResponse: { json: (body, options) => ({ body, options }) } },
     '@/lib/database': { pool: db }, '@/lib/metrics': metrics, '@/lib/cohort': cohortModule(db),
-    '@/lib/city-identity': { resolveCityId: async () => city, AmbiguousCityError: class extends Error {} },
+    '@/lib/city-identity': { resolveCityId: async () => city },
   });
   const query = async search => {
     const url = new URL(`http://localhost/api/cities/${city}/videos?limit=100&${search}`);
@@ -238,19 +208,9 @@ test('actual cohort SQL respects release, denominators, filters and identity', {
 
 test('actual status SQL distinguishes an unactivated audit archive from the active release', { timeout: 90000 }, async t => {
   const db = await database(t);
-  const filename = path.join(ROOT, 'src/app/api/status/route.ts');
-  const compiled = { exports: {} };
-  const source = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  vm.runInNewContext(source, { module: compiled, exports: compiled.exports, console,
-    require: name => {
-      if (name === 'next/server') return { NextResponse: { json: (body, options) => ({ body, options }) } };
-      if (name === '@/lib/database') return { pool: db };
-      throw new Error(name);
-    } }, { filename });
+  const api = loadTs('src/app/api/status/route.ts', { '@/lib/database': { pool: db } });
   const status = async () => {
-    const response = await compiled.exports.GET();
+    const response = await api.GET();
     assert.equal(response.body.success, true);
     return response.body.data;
   };
@@ -311,20 +271,13 @@ test('actual timeline SQL excludes unsourced recording dates and missing analysi
     await pedestrian(db, unknown, index, { crosswalk_use_or_not: true });
   }
   await db.query('SELECT refresh_materialized_views()');
-  const filename = path.join(ROOT, 'src/app/api/cities/[city]/metrics/[metric]/temporal/route.ts');
-  const compiled = { exports: {} };
-  const dependencies = {
+  const api = loadTs('src/app/api/cities/[city]/metrics/[metric]/temporal/route.ts', {
     'next/server': { NextResponse: { json: (body, options) => ({ body, options }) } },
     '@/lib/database': { pool: db }, '@/lib/metrics': metrics, '@/lib/cohort': cohortModule(db),
-    '@/lib/city-identity': { resolveCityId: async () => city, AmbiguousCityError: class extends Error {} },
-  };
-  const source = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  vm.runInNewContext(source, { module: compiled, exports: compiled.exports, URL, URLSearchParams, console,
-    require: name => { if (Object.hasOwn(dependencies, name)) return dependencies[name]; throw new Error(name); } }, { filename });
+    '@/lib/city-identity': { resolveCityId: async () => city },
+  });
   for (const basis of ['analysis', 'recorded']) {
-    const response = await compiled.exports.GET({ url: `http://localhost/api/cities/${city}/metrics/crosswalk-usage/temporal?basis=${basis}` },
+    const response = await api.GET({ url: `http://localhost/api/cities/${city}/metrics/crosswalk-usage/temporal?basis=${basis}` },
       { params: Promise.resolve({ city: String(city), metric: 'crosswalk-usage' }) });
     assert.equal(response.body.success, true);
     assert.equal(response.body.data.chartData.length, 1);
@@ -479,4 +432,34 @@ test('localization provenance follows the analyzed source and absent rows clear 
     'localization_analysis_run_id', 'localization_origin_run_id', 'localized_at', 'localization_route']) {
     assert.equal(changed[field], null, `${field} retained evidence from a different clip`);
   }
+});
+
+test('city details count one filtered population and keep each measure behind its validity gate', { timeout: 90000 }, async t => {
+  const db = await database(t);
+  await register(db, 'active-release', true);
+  const city = (await db.query("INSERT INTO cities(city,country) VALUES('Detail fixture','Synthetic') RETURNING id")).rows[0].id;
+  const status = value => Object.fromEntries(['gender', 'weather', 'daytime', 'age', 'vehicle_type', 'risky_crossing', 'run_red_light'].map(key => [key, { status: value }]));
+  const good = await seedVideo(db, city, 'detail_good', status('validated'));
+  const mixed = await seedVideo(db, city, 'detail_mixd', { ...status('validated'), gender: { status: 'invalid' } });
+  for (let index = 0; index < 30; index++) {
+    await pedestrian(db, good, index, { gender: index < 10 ? 'female' : 'male', weather: 'rain', daytime: true, age: 35, risky_crossing: index < 15, car: index < 6 });
+    await pedestrian(db, mixed, index, { gender: 'female', weather: 'sunrise', daytime: false, age: 70 });
+  }
+  const api = loadTs('src/app/api/cities/[city]/details/route.ts', {
+    '@/lib/database': { pool: db }, '@/lib/cohort': cohortModule(db),
+    '@/lib/city-identity': { resolveCityId: async () => city }, '@/lib/cohort-insights': { cohortInsights: () => [] },
+  });
+  const details = async search => (await api.GET({ url: `http://localhost/api/cities/${city}/details?${search}` }, { params: Promise.resolve({ city: String(city) }) }));
+  const all = (await details('')).body.data;
+  const plain = value => JSON.parse(JSON.stringify(value));
+  const gender = Object.fromEntries(all.demographics.gender.map(entry => [entry.type, entry.n]));
+  assert.deepEqual(gender, { female: 10, male: 20 }, 'the clip with an invalid gender classifier contributes nothing');
+  assert.deepEqual(plain(all.environment.weather).map(entry => entry.n), [30, 30]);
+  assert.equal(all.demographics.age.find(group => group.group === '30-44').risky_rate, 50);
+  assert.deepEqual(plain(all.vehicles), [{ type: 'car', n: 30, percentage: 20 }]);
+  assert.equal(all.measured_behavior.pedestrian_counts.analysed, 60);
+  const dark = (await details('daytime=false')).body.data;
+  assert.equal(dark.measured_behavior.pedestrian_counts.analysed, 30);
+  assert.deepEqual(plain(dark.environment.weather).map(entry => entry.type), ['sunrise']);
+  assert.equal((await details('minAge=99')).options.status, 404);
 });

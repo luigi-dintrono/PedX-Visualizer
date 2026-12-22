@@ -1,25 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const vm = require('node:vm');
-const path = require('node:path');
-const ts = require('typescript');
 const metrics = require('../scripts/lib/metric-definitions');
 const { relationshipEvidence } = require('../scripts/lib/relationship-evidence');
 const { generateCityInsights } = require('../scripts/generate-city-insights');
 const { validateCoreRows } = require('../scripts/lib/import-contract');
+const { loadTs, loadCohort: cohortModule, http } = require('./support/load-ts');
 
-function loadTs(relative, dependencies = {}) {
-  const filename = path.join(__dirname, '..', relative);
-  const source = ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
-  const compiled = { exports: {} };
-  vm.runInNewContext(source, { module: compiled, exports: compiled.exports, require: name => {
-    if (Object.hasOwn(dependencies, name)) return dependencies[name];
-    throw new Error(`Unexpected dependency: ${name}`);
-  }, URL, URLSearchParams, Date, console, process }, { filename });
-  return compiled.exports;
-}
-const cohortModule = (pool = { query: async () => ({ rows: [] }) }) => loadTs('src/lib/cohort.ts', { '@/lib/database': { pool }, '@/lib/metrics': metrics });
 
 test('fractions convert to percent once, including zero and one', () => {
   assert.equal(metrics.displayValue(0.4, '%'), '40.0');
@@ -65,7 +51,7 @@ test('Day/Night and pedestrian filters share known-flag denominators', () => {
   const query = cohortModule().buildCohortQuery(new URLSearchParams('daytime=false&gender=female&minAge=30&metric=run_red_light'));
   assert.match(query.text, /p\.daytime IS FALSE/);
   assert.match(query.text, /p\.age >=/);
-  assert.match(query.text, /COUNT\(p\.run_red_light\) FILTER/);
+  assert.match(query.text, /COUNT\(p\.run_red_light\) AS run_red_light_known/, 'unknown flags stay out of the denominator');
   assert.match(query.text, /v\.eligible_for_comparison IS TRUE/);
   assert.deepEqual(Array.from(query.values[0]), ['validated']);
   assert.match(query.text, /NULL::float AS severe_conflicts_per_100_ped/);
@@ -107,7 +93,7 @@ test('metric API preserves zeros, scales once, and forwards filters', async () =
   const api = loadTs('src/app/api/metrics/[metric]/route.ts', {
     'next/server': { NextResponse: { json: (body, options) => ({ body, options }) } },
     '@/lib/cohort': { getCohortCities: async search => { received = search; return { rows: [{ id: 1, city: 'A', run_red_light_rate: 0, run_red_light_sample: 30, total_videos: 1, total_pedestrians: 30 }, { id: 2, city: 'B', run_red_light_rate: 1, run_red_light_sample: 300, total_videos: 3, total_pedestrians: 300 }], scope: 'test', experimental: true }; } },
-    '@/lib/metrics': metrics, '@/lib/http': { READ_CACHE_HEADERS: {} },
+    '@/lib/metrics': metrics,
   });
   const response = await api.GET({ url: 'http://localhost/api/metrics/run_red_light?daytime=false&includeExperimental=true' }, { params: Promise.resolve({ metric: 'run_red_light' }) });
   assert.equal(response.body.data.cities[0].value, 0);
@@ -151,8 +137,8 @@ test('time series keeps zero observations and identifies analysis-date scope', a
   const api = loadTs('src/app/api/cities/[city]/metrics/[metric]/temporal/route.ts', {
     'next/server': { NextResponse: { json: body => ({ body }) } },
     '@/lib/database': { pool: { query: async text => { sql = text; return { rows: [{ month: '2026-10-01', value: 0, n: 50, videos: 2 }] }; } } },
-    '@/lib/city-identity': { resolveCityId: async () => 1, AmbiguousCityError: class extends Error {} },
-    '@/lib/cohort': { buildCohortQuery: () => ({ ctes: 'WITH eligible_videos AS (SELECT * FROM videos), population AS (SELECT * FROM pedestrians), observations AS (SELECT 1)', values: [] }) },
+    '@/lib/city-identity': { resolveCityId: async () => 1 },
+    '@/lib/cohort': { buildCohortQuery: () => ({ ctes: 'WITH eligible_videos AS (SELECT * FROM videos), observations AS (SELECT 1)', pedestrianFilter: '', values: [] }) },
     '@/lib/metrics': metrics,
   });
   const response = await api.GET({ url: 'http://localhost/api/cities/1/metrics/red-light/temporal' }, { params: Promise.resolve({ city: '1', metric: 'red-light' }) });
@@ -234,4 +220,37 @@ test('relationship component policies inherit detector families without overridi
   assert.equal((await query()).length, 0, 'experimental opt-in cannot override invalid families');
   registry = { risky_crossing: { status: 'validated' }, ...Object.fromEntries(familyNames.map(key => [key, { status: 'experimental' }])) };
   assert.equal((await query()).length, 6, 'current experimental detector families also supply absent components');
+});
+
+test('invalid filters answer 400 and outages answer 503 without leaking the cause', async () => {
+  const cities = pool => loadTs('src/app/api/cities/route.ts', { '@/lib/cohort': cohortModule(pool) });
+  for (const search of ['minAge=abc', 'maxCar=1.5', 'cityId=x', 'cityId=99999999999', 'metric=nope', 'analyzedBefore=never']) {
+    const response = await cities().GET({ url: `http://localhost/api/cities?${search}` });
+    assert.equal(response.options.status, 400, search);
+    assert.equal(response.body.success, false);
+  }
+  const log = console.error;
+  console.error = () => {};
+  try {
+    const response = await cities({ query: async () => { throw new Error('password authentication failed'); } }).GET({ url: 'http://localhost/api/cities' });
+    assert.equal(response.options.status, 503);
+    assert.doesNotMatch(response.body.error, /password/);
+  } finally { console.error = log; }
+  const ambiguous = loadTs('src/lib/city-identity.ts', { '@/lib/database': { pool: { query: async () => ({ rows: [{ id: 1 }, { id: 2 }] }) } } });
+  await assert.rejects(() => ambiguous.resolveCityId('Springfield'), error => error instanceof http.RequestError && error.status === 409);
+});
+
+test('simultaneous requests for one cohort share a query and later requests run again', async () => {
+  let queries = 0;
+  const cohort = cohortModule({ query: async sql => { if (sql.startsWith('WITH')) queries++; await new Promise(setImmediate); return { rows: [] }; } });
+  await Promise.all(['', '', 'minAge=30'].map(search => cohort.getCohortCities(new URLSearchParams(search))));
+  assert.equal(queries, 2);
+  await cohort.getCohortCities(new URLSearchParams());
+  assert.equal(queries, 3, 'a finished result is never reused, so a new release is visible at once');
+  let calls = 0;
+  const failing = cohortModule({ query: async () => { calls++; throw new Error('offline'); } });
+  await assert.rejects(() => failing.getCohortCities(new URLSearchParams()), /offline/);
+  const first = calls;
+  await assert.rejects(() => failing.getCohortCities(new URLSearchParams()), /offline/);
+  assert.ok(calls > first, 'a failure is not remembered');
 });

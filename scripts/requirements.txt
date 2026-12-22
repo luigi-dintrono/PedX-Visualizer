@@ -1,0 +1,6 @@
+# Packages for scripts/estimate_city_rates.py (Python 3.12 or newer).
+jax==0.12.2
+numpy==2.5.5
+numpyro==0.23.0
+psycopg[binary]==3.3.10
+scipy==1.18.1

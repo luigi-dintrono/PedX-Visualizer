@@ -192,6 +192,7 @@ class DatabaseAggregator {
         this.releaseManifest = releaseManifest;
         this.cityCache = new Map(); // Cache for city lookups
         this.videoCache = new Map(); // Cache for video lookups
+        this.dimensionCache = new Map(); // Dimension ids by type and value
         this.currentImportBatchId = null;
     }
 
@@ -707,6 +708,21 @@ class DatabaseAggregator {
         log(`Processed ${videoData.length} videos`);
     }
 
+    // One statement per few hundred rows. A statement per row costs one network round trip
+    // each, which dominated publishing to a remote database.
+    async insertRows(table, rows) {
+        if (!rows.length) return;
+        const columns = Object.keys(rows[0]);
+        // PostgreSQL accepts at most 65,535 parameters in one statement.
+        const size = Math.min(500, Math.floor(65535 / columns.length));
+        for (let start = 0; start < rows.length; start += size) {
+            const chunk = rows.slice(start, start + size);
+            const tuples = chunk.map((_, row) => `(${columns.map((_, column) => `$${row * columns.length + column + 1}`).join(', ')})`);
+            await this.db.query(`INSERT INTO ${table} (${columns.join(', ')}) VALUES ${tuples.join(', ')}`,
+                chunk.flatMap(row => columns.map(column => row[column])));
+        }
+    }
+
     async aggregatePedestrians(pedestrianData) {
         log('Aggregating pedestrians data...');
         // Replace the complete partition, including removed tracks and zero-track reruns.
@@ -714,15 +730,14 @@ class DatabaseAggregator {
         const videoIds = [...this.videoCache.values()];
         if (videoIds.length) await this.db.query('DELETE FROM pedestrians WHERE video_id = ANY($1::int[])', [videoIds]);
         
-        let processed = 0;
-        for (const row of pedestrianData) {
+        const rows = pedestrianData.map(row => {
             try {
                 const videoId = this.videoCache.get(row.link);
                 if (!videoId) {
                     throw new Error(`Video not found for pedestrian ${row.track_id}: ${row.link}`);
                 }
 
-                const pedestrianData = {
+                return {
                     video_id: videoId,
                     track_id: safeInteger(row.track_id),
                     crossed: safeBoolean(row.crossed),
@@ -800,24 +815,17 @@ class DatabaseAggregator {
                     crossing_speed_mps: safeNumeric(row.crossing_speed_mps),
                     decision_delay_s: safeNumeric(row.decision_delay_s)
                 };
-
-                const columns = Object.keys(pedestrianData);
-                const placeholders = columns.map((_, index) => `$${index + 1}`);
-                await this.db.query(
-                    `INSERT INTO pedestrians (${columns.join(', ')}) VALUES (${placeholders.join(', ')})`,
-                    Object.values(pedestrianData)
-                );
-                
-                processed++;
-                if (processed % 100 === 0) {
-                    log(`Processed ${processed} pedestrians...`);
-                }
             } catch (error) {
                 throw new Error(`Pedestrian import failed: ${row.link}/${row.track_id}`, { cause: error });
             }
+        });
+        try {
+            await this.insertRows('pedestrians', rows);
+        } catch (error) {
+            throw new Error('Pedestrian import failed', { cause: error });
         }
         
-        log(`Processed ${processed} pedestrians`);
+        log(`Processed ${rows.length} pedestrians`);
     }
 
     // Analytics aggregation with improved structure
@@ -870,9 +878,9 @@ class DatabaseAggregator {
         if (this.releaseManifest) {
             const release = this.releaseManifest.dataset_release_id;
             await this.db.query('DELETE FROM dataset_statistics WHERE dataset_release_id = $1 AND file_name = $2', [release, filename]);
-            for (let index = 0; index < data.length; index++) {
-                await this.db.query('INSERT INTO dataset_statistics(dataset_release_id, file_name, row_number, payload) VALUES ($1, $2, $3, $4::jsonb)', [release, filename, index + 1, JSON.stringify(data[index])]);
-            }
+            await this.insertRows('dataset_statistics', data.map((row, index) => ({
+                dataset_release_id: release, file_name: filename, row_number: index + 1, payload: JSON.stringify(row),
+            })));
         }
 
         // Idempotency: facts have no unique constraint, so re-running the aggregator
@@ -880,6 +888,7 @@ class DatabaseAggregator {
         // data_source) before inserting the fresh ones.
         await this.db.query('DELETE FROM analytics_facts WHERE data_source = $1', [filename]);
 
+        const facts = [];
         for (const row of data) {
             try {
                 // Process each column in the row
@@ -893,27 +902,22 @@ class DatabaseAggregator {
                     // Get or create dimension
                     const dimensionId = await this.getOrCreateDimension(factConfig.dimensionType, factConfig.dimensionValue);
                     
-                    // Insert fact
-                    await this.db.query(`
-                        INSERT INTO analytics_facts (
-                            fact_type, metric_name, dimension_id, value_numeric, 
-                            value_percentage, correlation_coefficient, sample_size, data_source
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                    `, [
-                        factConfig.factType,
-                        factConfig.metricName,
-                        dimensionId,
-                        factConfig.valueNumeric,
-                        factConfig.valuePercentage,
-                        factConfig.correlationCoefficient,
-                        factConfig.sampleSize,
-                        filename
-                    ]);
+                    facts.push({
+                        fact_type: factConfig.factType,
+                        metric_name: factConfig.metricName,
+                        dimension_id: dimensionId,
+                        value_numeric: factConfig.valueNumeric,
+                        value_percentage: factConfig.valuePercentage,
+                        correlation_coefficient: factConfig.correlationCoefficient,
+                        sample_size: factConfig.sampleSize,
+                        data_source: filename
+                    });
                 }
             } catch (error) {
                 throw new Error(`Statistics row import failed: ${filename}`, { cause: error });
             }
         }
+        await this.insertRows('analytics_facts', facts);
     }
 
     getFactConfig(filename, columnName, value, row = {}) {
@@ -1061,6 +1065,12 @@ class DatabaseAggregator {
     }
 
     async getOrCreateDimension(dimensionType, dimensionValue) {
+        const key = JSON.stringify([dimensionType, dimensionValue]);
+        if (!this.dimensionCache.has(key)) this.dimensionCache.set(key, await this.findOrCreateDimension(dimensionType, dimensionValue));
+        return this.dimensionCache.get(key);
+    }
+
+    async findOrCreateDimension(dimensionType, dimensionValue) {
         try {
             // Try to get existing dimension
             const existing = await this.db.query(

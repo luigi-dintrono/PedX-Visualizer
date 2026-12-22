@@ -6,17 +6,19 @@ export async function GET() {
     const result = await pool.query(`WITH active_release AS (
       SELECT dataset_release_id, model_status FROM dataset_releases WHERE is_active
     ), scoped_videos AS (
-      SELECT * FROM videos WHERE dataset_release_id = (SELECT dataset_release_id FROM active_release)
+      SELECT city_id, metric_validity, eligible_for_comparison AND EXISTS (SELECT 1 FROM active_release) AS eligible,
+        (SELECT COUNT(*) FROM pedestrians p WHERE p.video_id = videos.id) AS pedestrians
+      FROM videos WHERE dataset_release_id = (SELECT dataset_release_id FROM active_release)
         OR NOT EXISTS (SELECT 1 FROM active_release)
     ) SELECT
       ARRAY(SELECT dataset_release_id FROM active_release) AS releases,
       EXISTS (SELECT 1 FROM active_release) AS has_active_release,
-      COUNT(*)::int AS videos, COUNT(*) FILTER (WHERE eligible_for_comparison AND EXISTS (SELECT 1 FROM active_release))::int AS eligible_videos,
-      COUNT(DISTINCT city_id)::int AS cities, COUNT(DISTINCT city_id) FILTER (WHERE eligible_for_comparison AND EXISTS (SELECT 1 FROM active_release))::int AS eligible_cities,
+      COUNT(*)::int AS videos, COUNT(*) FILTER (WHERE eligible)::int AS eligible_videos,
+      COUNT(DISTINCT city_id)::int AS cities, COUNT(DISTINCT city_id) FILTER (WHERE eligible)::int AS eligible_cities,
       COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM jsonb_each(metric_validity) e WHERE e.value->>'status' IN ('invalid','invalid_legacy')))::int AS invalid_videos,
       COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM jsonb_each(metric_validity) e WHERE e.value->>'status' IN ('experimental','unknown')))::int AS experimental_videos,
-      (SELECT COUNT(*)::int FROM pedestrians p JOIN scoped_videos v ON v.id = p.video_id) AS pedestrians,
-      (SELECT COUNT(*)::int FROM pedestrians p JOIN scoped_videos v ON v.id = p.video_id WHERE v.eligible_for_comparison AND EXISTS (SELECT 1 FROM active_release)) AS eligible_pedestrians,
+      COALESCE(SUM(pedestrians), 0)::int AS pedestrians,
+      COALESCE(SUM(pedestrians) FILTER (WHERE eligible), 0)::int AS eligible_pedestrians,
       (SELECT model_status FROM active_release) AS model_status
       FROM scoped_videos`);
     const row = result.rows[0];

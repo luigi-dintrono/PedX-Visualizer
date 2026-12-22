@@ -260,17 +260,17 @@ function MainContent({ isInfoSidebarOpen, setIsInfoSidebarOpen }: {
   const activeBadges = getActiveFilterBadges();
 
   return (
-    <ResizablePanelGroup direction="horizontal" className="flex-1 min-w-0">
+    <ResizablePanelGroup orientation="horizontal" className="flex-1 min-w-0">
       {/* Main Content Area */}
       <ResizablePanel 
-        id="globe-panel" order={1}
-        defaultSize={!compact && isInfoSidebarOpen ? 62 : 100}
-        minSize={40}
+        id="globe-panel"
+        defaultSize={!compact && isInfoSidebarOpen ? "62%" : "100%"}
+        minSize="40%"
         className="flex flex-col min-w-0"
       >
         <SidebarInset className="flex flex-col h-dvh min-w-0">
           {/* Top Bar with Sidebar Triggers */}
-          <div className="min-h-12 border-b flex flex-wrap items-center justify-between gap-2 px-3 py-2 flex-shrink-0">
+          <div className="min-h-12 border-b flex flex-wrap items-center justify-between gap-2 px-3 py-2 shrink-0">
             <div className="flex items-center gap-2 flex-1 min-w-0 overflow-hidden">
               <SidebarTrigger />
               <h1 className="text-base font-semibold whitespace-nowrap">PedX Visualizer</h1>
@@ -328,13 +328,13 @@ function MainContent({ isInfoSidebarOpen, setIsInfoSidebarOpen }: {
 
       {/* Right Info Sidebar - Collapsible and Resizable */}
       {!compact && isInfoSidebarOpen && (
-        <ResizablePanel id="details-panel" order={2} defaultSize={38} minSize={30} maxSize={60}>
+        <ResizablePanel id="details-panel" defaultSize="38%" minSize="30%" maxSize="60%">
           <InfoSidebar />
         </ResizablePanel>
       )}
       {compact && (
         <Sheet open={mobileInfoOpen} onOpenChange={setMobileInfoOpen}>
-          <SheetContent side="right" className="w-full sm:w-[34rem] sm:max-w-[90vw] gap-0 pt-10">
+          <SheetContent side="right" className="w-full sm:w-136 sm:max-w-[90vw] gap-0 pt-10">
             <SheetHeader className="sr-only">
               <SheetTitle>Observation details</SheetTitle>
               <SheetDescription>Evidence, videos, and measurement coverage for the selected location.</SheetDescription>

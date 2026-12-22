@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { pool } from '@/lib/database';
-import { resolveCityId, AmbiguousCityError } from '@/lib/city-identity';
+import { resolveCityId } from '@/lib/city-identity';
 import { buildCohortQuery } from '@/lib/cohort';
 import { METRICS } from '@/lib/metrics';
+import { errorResponse } from '@/lib/http';
 
 export async function GET(
   request: NextRequest,
@@ -20,8 +21,7 @@ export async function GET(
     // Stored video summaries describe the entire clip, and may use invalid measures.
     // Derive marker rates from the same filtered, known observations as the city cards.
     const rateColumns = Object.entries(METRICS).filter(([, definition]) => definition.flag).flatMap(([metric, definition]) => {
-      const keys = [...new Set([definition.validityKey, metric, definition.property].filter(Boolean))];
-      const allowed = `COALESCE(${keys.map(key => `v.metric_validity->'${key}'->>'status'`).join(', ')}, 'unknown') = ANY($1::text[])`;
+      const allowed = `e.ok_${metric}`;
       const known = `COUNT(p.${definition.flag}) FILTER (WHERE ${allowed})`;
       const positive = `COUNT(*) FILTER (WHERE p.${definition.flag} IS TRUE AND ${allowed})`;
       const column = ({ risky_crossing: 'risky_crossing_ratio', run_red_light: 'run_red_light_ratio', crosswalk_usage: 'crosswalk_usage_ratio', phone_usage: 'phone_usage_ratio' } as Record<string, string>)[metric];
@@ -46,7 +46,8 @@ export async function GET(
         v.localization_route,
         v.localization_route_length_m,
         v.localization_trajectory_source,
-        rates.*,
+        ${Object.values(METRICS).filter(definition => definition.flag).map(definition => `rates.${definition.sample}`).join(', ')},
+        rates.risky_crossing_ratio, rates.run_red_light_ratio, rates.crosswalk_usage_ratio, rates.phone_usage_ratio,
         v.discovery_run_id, v.sampling_strategy, v.search_order,
         v.main_weather, v.dataset_release_id, v.analysis_status, v.eligibility_status,
         v.metric_validity, v.searched_city_id, v.verified_city_id, v.recorded_at, v.analyzed_at,
@@ -54,12 +55,13 @@ export async function GET(
         c.country,
         c.latitude as city_latitude,
         c.longitude as city_longitude
-      FROM eligible_videos v
+      FROM eligible_videos e
+      JOIN videos v ON v.id = e.id
       JOIN cities c ON v.city_id = c.id
       JOIN observations o ON o.city_id = v.city_id
-      LEFT JOIN LATERAL (SELECT ${rateColumns.join(', ')} FROM population p WHERE p.video_id = v.id) rates ON TRUE
-      WHERE ${cohort.hasPedestrianFilters ? 'EXISTS (SELECT 1 FROM population matching WHERE matching.video_id = v.id)' : 'TRUE'}
-      ORDER BY v.created_at DESC
+      LEFT JOIN LATERAL (SELECT COUNT(*) AS matching, ${rateColumns.join(', ')} FROM pedestrians p WHERE p.video_id = v.id${cohort.pedestrianFilter}) rates ON TRUE
+      WHERE ${cohort.hasPedestrianFilters ? 'rates.matching > 0' : 'TRUE'}
+      ORDER BY v.created_at DESC, v.id DESC
       LIMIT ${limit}
     `;
 
@@ -94,11 +96,7 @@ export async function GET(
       count: videos.length
     });
   } catch (error) {
-    console.error('Error fetching city videos:', error);
-    return NextResponse.json(
-      { success: false, error: error instanceof AmbiguousCityError ? error.message : 'Failed to fetch city videos' },
-      { status: error instanceof AmbiguousCityError ? 409 : 503 }
-    );
+    return errorResponse(error, 'Failed to fetch city videos');
   }
 }
 

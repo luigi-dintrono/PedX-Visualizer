@@ -249,7 +249,6 @@ export interface CityGlobeData {
   phone_usage_ranked?: number | null;
   // /api/cities only:
   videos_analyzed?: number | string | null;
-  measured_speed_video_count?: number | string | null;
   avg_phone_usage_ratio?: number | string | null;
   literacy_rate?: number | string | null;
   gini?: number | string | null;
