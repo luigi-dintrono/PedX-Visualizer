@@ -260,12 +260,12 @@ function MainContent({ isInfoSidebarOpen, setIsInfoSidebarOpen }: {
   const activeBadges = getActiveFilterBadges();
 
   return (
-    <ResizablePanelGroup direction="horizontal" className="flex-1 min-w-0">
+    <ResizablePanelGroup orientation="horizontal" className="flex-1 min-w-0">
       {/* Main Content Area */}
       <ResizablePanel 
-        id="globe-panel" order={1}
-        defaultSize={!compact && isInfoSidebarOpen ? 62 : 100}
-        minSize={40}
+        id="globe-panel"
+        defaultSize={!compact && isInfoSidebarOpen ? "62%" : "100%"}
+        minSize="40%"
         className="flex flex-col min-w-0"
       >
         <SidebarInset className="flex flex-col h-dvh min-w-0">
@@ -328,7 +328,7 @@ function MainContent({ isInfoSidebarOpen, setIsInfoSidebarOpen }: {
 
       {/* Right Info Sidebar - Collapsible and Resizable */}
       {!compact && isInfoSidebarOpen && (
-        <ResizablePanel id="details-panel" order={2} defaultSize={38} minSize={30} maxSize={60}>
+        <ResizablePanel id="details-panel" defaultSize="38%" minSize="30%" maxSize="60%">
           <InfoSidebar />
         </ResizablePanel>
       )}
