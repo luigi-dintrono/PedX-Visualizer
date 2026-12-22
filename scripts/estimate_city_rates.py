@@ -33,6 +33,7 @@ Each fit is tagged with an explicitly requested dataset release. Unversioned wri
 disabled. A fit may publish only while that release remains active; publication clears
 previous-release intervals. Failed fits can retain only estimates from the same release.
 
+Setup: pip install -r scripts/requirements.txt
 Usage: python scripts/estimate_city_rates.py [--metric risky_crossing] [--draws 1000]
                                              [--chains 4] [--seed 20261010] [--dry-run]
 DATABASE_URL is read from the environment, else from .env.local / .env.
