@@ -95,6 +95,17 @@ test('pandas float boolean tokens are accepted while invalid text is rejected', 
   assert.equal(Aggregator.safeBoolean('nan'), null);
   assert.throws(() => Aggregator.safeBoolean('unrecognized-value'), /Invalid boolean/);
 });
+test('the producer labels Day, Evening and Night are imported; only Day is daylight', async () => {
+  const inserts = [];
+  const importer = new Aggregator({ db: { query: async (sql, values) => { if (sql.startsWith('INSERT')) inserts.push({ sql, values }); return { rows: [] }; } } });
+  importer.videoCache.set('abcdefghijk', 7);
+  const labels = ['Day', 'Evening', 'Night', '', '1.0', '0'];
+  await importer.aggregatePedestrians(labels.map((daytime, index) => ({ link: 'abcdefghijk', track_id: index, daytime })));
+  const columns = inserts[0].sql.match(/\((.*?)\)/)[1].split(', ');
+  assert.deepEqual(inserts[0].values.filter((_, index) => index % columns.length === columns.indexOf('daytime')),
+    [true, false, false, null, true, false]);
+  await assert.rejects(() => importer.aggregatePedestrians([{ link: 'abcdefghijk', track_id: 1, daytime: 'Dusk' }]), /Pedestrian import failed/);
+});
 test('standalone imports cannot bypass an active immutable release', async () => {
   const events = [];
   const db = { query: async sql => { events.push(sql); return { rows: sql.includes('FROM dataset_releases') ? [{ dataset_release_id: 'active' }] : [] }; } };

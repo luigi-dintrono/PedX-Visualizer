@@ -88,6 +88,15 @@ function safeBoolean(value) {
     throw new Error(`Invalid boolean token: ${value}`);
 }
 
+// PedX-Insight labels an observation Day, Evening or Night. Only Day asserts daylight: its
+// JAAD validation scores the classifier with Evening counted as night, so the same rule applies here.
+function safeDaytime(value) {
+    const label = String(value ?? '').trim().toLowerCase();
+    if (label === 'day') return true;
+    if (label === 'evening' || label === 'night') return false;
+    return safeBoolean(value);
+}
+
 // Helper function to safely parse integer values
 function safeInteger(value) {
     if (value === null || value === undefined || value === '') {
@@ -767,7 +776,7 @@ class DatabaseAggregator {
                     vest_dress: safeBoolean(row.vest_dress),
                     sling_dress: safeBoolean(row.sling_dress),
                     weather: cleanString(row.weather),
-                    daytime: safeBoolean(row.daytime),
+                    daytime: safeDaytime(row.daytime),
                     police_car: safeBoolean(row.police_car),
                     arrow_board: safeBoolean(row.arrow_board),
                     cones: safeBoolean(row.cones),
