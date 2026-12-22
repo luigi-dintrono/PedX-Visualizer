@@ -401,6 +401,36 @@ test('actual publisher replaces partitions/attributes, activates atomically and 
   assert.equal((await db.query("SELECT count(*)::int AS n FROM dataset_releases WHERE dataset_release_id='actual-release-3'")).rows[0].n, 0);
 });
 
+test('a re-import keeps durations, retracts other values and records history without a statement per video', { timeout: 90000 }, async t => {
+  const db = await database(t);
+  await db.query("INSERT INTO cities(city, country) VALUES('Testville', 'Testland')");
+  const link = index => `video-${String(index).padStart(5, '0')}`;
+  const videos = extra => Array.from({ length: 40 }, (_, index) => ({ link: link(index), video_name: `clip ${index}`,
+    city: index % 2 ? 'Testville' : `Town ${index}`, country: 'Testland', city_id: index % 2 ? 'place:testville' : `place:town-${index}`, ...extra }));
+  const run = async rows => {
+    let statements = 0;
+    const importer = new Aggregator({ db: { query: (sql, values) => { statements++; return db.query(sql, values); } } });
+    await importer.aggregateCities(rows);
+    await importer.aggregateVideos(rows, new Map());
+    assert.equal(importer.videoCache.size, 40);
+    return statements;
+  };
+  await run(videos({ duration_seconds: '61.5', duration_source: 'video', total_vehicles: '9', source_video_sha256: 'a'.repeat(64) }));
+  await db.query("UPDATE videos SET latitude = 1, longitude = 2, localization_status = 'ok'");
+  await db.query('UPDATE videos SET source_video_sha256 = $1 WHERE link = $2', ['b'.repeat(64), link(3)]);
+  assert.ok(await run(videos({ duration_seconds: '', duration_source: '', total_vehicles: '', source_video_sha256: 'a'.repeat(64) })) < 10);
+
+  const stored = (await db.query('SELECT link, duration_seconds::float AS duration, duration_source, total_vehicles, latitude FROM videos ORDER BY link')).rows;
+  assert.equal(stored.length, 40);
+  for (const row of stored) {
+    assert.deepEqual([row.duration, row.duration_source, row.total_vehicles], [61.5, 'video', null]);
+    // Only the video whose source clip changed loses its position.
+    assert.equal(row.latitude == null, row.link === link(3));
+  }
+  assert.equal(Number((await db.query('SELECT count(DISTINCT video_id) AS n FROM video_update_history')).rows[0].n), 40);
+  assert.deepEqual((await db.query("SELECT external_city_id FROM cities WHERE city = 'Testville'")).rows, [{ external_city_id: 'place:testville' }]);
+  assert.equal(Number((await db.query('SELECT count(*) AS n FROM cities')).rows[0].n), 21);
+});
 test('localization provenance follows the analyzed source and absent rows clear previous geography', { timeout: 90000 }, async t => {
   const db = await database(t);
   const link = 'abcdefghijk';

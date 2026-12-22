@@ -44,9 +44,10 @@ async function generateInsights({ db, dryRun = false } = {}) {
       FROM cities c LEFT JOIN videos v ON v.city_id = c.id AND v.eligible_for_comparison IS TRUE
         AND v.dataset_release_id = (SELECT dataset_release_id FROM dataset_releases WHERE is_active)
       LEFT JOIN pedestrians p ON p.video_id = v.id GROUP BY c.id ORDER BY c.id`);
-  for (const city of result.rows) {
-    // Always replace, even with no eligible rows, so old claims cannot survive a rerun.
-    if (!dryRun) await db.query('UPDATE cities SET insights = $1::jsonb WHERE id = $2', [JSON.stringify(generateCityInsights(city)), city.city_id]);
+  // Always replace, even with no eligible rows, so old claims cannot survive a rerun.
+  if (!dryRun) {
+    await db.query('UPDATE cities SET insights = generated.insights FROM unnest($1::int[], $2::jsonb[]) AS generated(id, insights) WHERE cities.id = generated.id',
+      [result.rows.map(city => city.city_id), result.rows.map(city => JSON.stringify(generateCityInsights(city)))]);
   }
   return { processed: result.rows.length };
 }
@@ -54,7 +55,8 @@ async function main() {
   require('dotenv').config({ path: '.env.local' });
   require('dotenv').config();
   const { Pool } = require('pg');
-  const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: (process.env.DATABASE_URL || '').includes('sslmode=require') || process.env.NODE_ENV === 'production' ? { rejectUnauthorized: process.env.DB_SSL_INSECURE !== '1' } : false });
+  const { databaseConfig } = require('./lib/db-config');
+  const pool = new Pool(databaseConfig());
   const db = await pool.connect();
   try {
     await db.query('BEGIN');

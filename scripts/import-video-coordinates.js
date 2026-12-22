@@ -31,6 +31,7 @@ const fs = require('fs');
 const path = require('path');
 const csv = require('csv-parser');
 const { Pool } = require('pg');
+const { databaseConfig } = require('./lib/db-config');
 const { assertStandaloneImportAllowed } = require('./lib/release-guard');
 
 // --- CLI args ---
@@ -41,6 +42,26 @@ const defaultCsvPath =
   (csvFlagIndex !== -1 && args[csvFlagIndex + 1]) ||
   process.env.VIDEO_LOCATIONS_CSV ||
   path.join('summary_data', 'all_video_locations.csv');
+
+// Every stored location field with the type its JSON value is read as.
+const LOCATION_TYPES = {
+  latitude: 'numeric', longitude: 'numeric', localization_confidence: 'text', street_name: 'text',
+  localization_status: 'text', localization_spread_m: 'numeric', localization_candidates: 'jsonb',
+  localization_route: 'jsonb', localization_route_length_m: 'numeric', localization_trajectory_source: 'text',
+  localization_source_video_sha256: 'text', localization_analysis_run_id: 'text',
+  localization_origin_run_id: 'text', localized_at: 'timestamptz',
+};
+// A row without a position clears the old geographic evidence as one unit: its fields are
+// NULL. A row that names its source clip or run updates only the video that still has them.
+const UPDATE_LOCATIONS = `UPDATE videos
+  SET ${Object.keys(LOCATION_TYPES).map(column => `${column} = located.${column}`).join(', ')},
+    last_updated_at = CASE WHEN located.localization_status = 'ok' THEN CURRENT_TIMESTAMP ELSE videos.last_updated_at END
+  FROM jsonb_to_recordset($1::jsonb) AS located(link text, ${Object.entries(LOCATION_TYPES).map(([column, type]) => `${column} ${type}`).join(', ')})
+  WHERE videos.link = located.link
+    AND (located.localization_source_video_sha256 IS NULL OR videos.source_video_sha256 = located.localization_source_video_sha256)
+    AND (located.localization_analysis_run_id IS NULL OR videos.analysis_run_id = located.localization_analysis_run_id)
+  RETURNING videos.link, videos.video_name`;
+const BATCH_SIZE = 500;
 
 function readCSV(filePath) {
   return new Promise((resolve, reject) => {
@@ -69,11 +90,7 @@ async function importVideoCoordinates({ db = null, csvPath = defaultCsvPath, dry
     throw new Error(`Localization CSV not found: ${csvPath}`);
   }
 
-  if (ownsClient) ownedPool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: (process.env.DATABASE_URL || '').includes('sslmode=require') || process.env.NODE_ENV === 'production'
-        ? { rejectUnauthorized: process.env.DB_SSL_INSECURE !== '1' } : false, // honor sslmode=require (e.g. Neon) even outside production
-  });
+  if (ownsClient) ownedPool = new Pool(databaseConfig());
 
   const pool = db || await ownedPool.connect();
   try {
@@ -86,23 +103,20 @@ async function importVideoCoordinates({ db = null, csvPath = defaultCsvPath, dry
     const rows = await readCSV(csvPath);
     console.log(`1. Read ${rows.length} localization rows\n`);
 
-    let updatedOk = 0;
-    let statusOnly = 0;
-    let linkNotFound = 0;
     let skippedBadRows = 0;
-    const samples = [];
+    const locations = [];
 
     console.log('2. Applying updates...');
     const seenLinks = new Set();
     for (const row of rows) {
       const link = (row.link || '').trim();
       const status = (row.status || '').trim();
-      if (seenLinks.has(link)) throw new Error(`Duplicate localization row: ${link}`);
-      seenLinks.add(link);
       if (!link) {
         skippedBadRows++;
         continue;
       }
+      if (seenLinks.has(link)) throw new Error(`Duplicate localization row: ${link}`);
+      seenLinks.add(link);
 
       if (status === 'ok') {
         const lat = parseCoord(row.lat, -90, 90);
@@ -116,14 +130,14 @@ async function importVideoCoordinates({ db = null, csvPath = defaultCsvPath, dry
         const street = (row.street_names || '').trim() || null;
         const spread = parseFloat(row.confidence_spread_m);
         const spreadM = Number.isFinite(spread) && spread >= 0 ? spread : null;
-        // candidates is a JSON array string; store as JSONB (null if absent/unparseable).
+        // candidates is a JSON array string (null if absent or empty).
         let candidates = null;
         const rawCandidates = (row.candidates || '').trim();
         if (rawCandidates) {
           try {
             const parsed = JSON.parse(rawCandidates);
             if (!Array.isArray(parsed)) throw new Error('Candidates must be an array');
-            if (parsed.length) candidates = JSON.stringify(parsed);
+            if (parsed.length) candidates = parsed;
           } catch (cause) { throw new Error(`Invalid candidates JSON for ${link}`, { cause }); }
         }
 
@@ -144,7 +158,7 @@ async function importVideoCoordinates({ db = null, csvPath = defaultCsvPath, dry
               : [];
             if (!Array.isArray(parsed) || points.length !== parsed.length) throw new Error('Invalid route coordinates');
             // A polyline needs two points; a single point is already the chosen position.
-            if (points.length >= 2) route = JSON.stringify(points);
+            if (points.length >= 2) route = points;
           } catch (cause) { throw new Error(`Invalid route JSON for ${link}`, { cause }); }
         }
         const routeLenRaw = parseFloat(row.route_length_m);
@@ -158,57 +172,39 @@ async function importVideoCoordinates({ db = null, csvPath = defaultCsvPath, dry
         if (localizedAt && !Number.isFinite(Date.parse(localizedAt))) throw new Error(`Invalid localized_at for ${link}`);
 
         if (preview) {
-          console.log(`   [dry-run] ${link}: latitude=${lat}, longitude=${lon}, confidence=${confidence}, spread_m=${spreadM}, candidates=${candidates ? JSON.parse(candidates).length : 0}, route=${route ? JSON.parse(route).length : 0} pts, street=${street}`);
-          updatedOk++;
-          continue;
+          console.log(`   [dry-run] ${link}: latitude=${lat}, longitude=${lon}, confidence=${confidence}, spread_m=${spreadM}, candidates=${candidates?.length ?? 0}, route=${route?.length ?? 0} pts, street=${street}`);
         }
-        const result = await pool.query(
-          `UPDATE videos
-           SET latitude = $1, longitude = $2, localization_confidence = $3,
-               street_name = $4, localization_status = $5,
-               localization_spread_m = $6, localization_candidates = $7::jsonb,
-               localization_route = $9::jsonb,
-               localization_route_length_m = $10,
-               localization_trajectory_source = $11,
-               localization_source_video_sha256 = $12,
-               localization_analysis_run_id = $13,
-               localization_origin_run_id = $14,
-               localized_at = $15::timestamptz,
-               last_updated_at = CURRENT_TIMESTAMP
-           WHERE link = $8 AND ($12::text IS NULL OR source_video_sha256 = $12)
-             AND ($13::text IS NULL OR analysis_run_id = $13)
-           RETURNING id, video_name`,
-          [lat, lon, confidence, street ? street.slice(0, 255) : null, status, spreadM, candidates, link,
-           route, routeLen, trajSource, sourceHash, analysisRunId, originRunId, localizedAt]
-        );
-        if (result.rows.length > 0) {
-          updatedOk++;
-          if (samples.length < 5) samples.push(`${result.rows[0].video_name} → ${lat}, ${lon} (${confidence || 'n/a'})`);
-        } else {
-          linkNotFound++;
-          console.log(`   ⚠️  ${link}: no videos row with this link — run the aggregator first`);
-        }
+        locations.push({
+          link, latitude: lat, longitude: lon, localization_confidence: confidence,
+          street_name: street ? street.slice(0, 255) : null, localization_status: status,
+          localization_spread_m: spreadM, localization_candidates: candidates, localization_route: route,
+          localization_route_length_m: routeLen, localization_trajectory_source: trajSource,
+          localization_source_video_sha256: sourceHash, localization_analysis_run_id: analysisRunId,
+          localization_origin_run_id: originRunId, localized_at: localizedAt,
+        });
       } else {
-        // A failed/unbound result clears the old geographic evidence as one unit.
-        if (preview) {
-          console.log(`   [dry-run] ${link}: localization_status=${status || 'unknown'} (status only)`);
-          statusOnly++;
-          continue;
-        }
-        const result = await pool.query(
-          `UPDATE videos SET localization_status = $1, latitude = NULL, longitude = NULL,
-             localization_confidence = NULL, localization_spread_m = NULL, street_name = NULL,
-             localization_candidates = NULL, localization_route = NULL,
-             localization_route_length_m = NULL, localization_trajectory_source = NULL,
-             localization_source_video_sha256 = NULL, localization_analysis_run_id = NULL,
-             localization_origin_run_id = NULL, localized_at = NULL
-           WHERE link = $2 RETURNING id`,
-          [status || 'unknown', link]
-        );
-        if (result.rows.length > 0) statusOnly++;
-        else linkNotFound++;
+        if (preview) console.log(`   [dry-run] ${link}: localization_status=${status || 'unknown'} (status only)`);
+        locations.push({ link, localization_status: status || 'unknown' });
       }
     }
+
+    const names = new Map();
+    if (preview) {
+      for (const { link } of locations) names.set(link, link);
+    } else {
+      for (let start = 0; start < locations.length; start += BATCH_SIZE) {
+        const result = await pool.query(UPDATE_LOCATIONS, [JSON.stringify(locations.slice(start, start + BATCH_SIZE))]);
+        for (const row of result.rows) names.set(row.link, row.video_name);
+      }
+    }
+    const stored = locations.filter(({ link }) => names.has(link));
+    for (const { link } of locations) {
+      if (!names.has(link)) console.log(`   ⚠️  ${link}: no videos row with this link and source — run the aggregator first`);
+    }
+    const linkNotFound = locations.length - stored.length;
+    const located = stored.filter(row => row.localization_status === 'ok');
+    const updatedOk = located.length;
+    const statusOnly = stored.length - updatedOk;
     console.log('');
 
     console.log('3. Summary:');
@@ -217,9 +213,11 @@ async function importVideoCoordinates({ db = null, csvPath = defaultCsvPath, dry
     console.log(`   ⚠️  Links not in DB:         ${linkNotFound}`);
     console.log(`   ⚠️  Skipped bad rows:        ${skippedBadRows}\n`);
 
-    if (samples.length > 0) {
+    if (located.length && !preview) {
       console.log('   📍 Sample updates:');
-      samples.forEach((s) => console.log(`      - ${s}`));
+      for (const row of located.slice(0, 5)) {
+        console.log(`      - ${names.get(row.link)} → ${row.latitude}, ${row.longitude} (${row.localization_confidence || 'n/a'})`);
+      }
       console.log('');
     }
 

@@ -47,20 +47,22 @@ test('pedestrian SQL errors propagate to the transaction owner', async () => {
   await assert.rejects(() => importer.aggregatePedestrians([{ link: 'abcdefghijk', track_id: 1 }]), /Pedestrian import failed/);
 });
 test('ambiguous legacy cities are refused instead of assigning an arbitrary country/admin row', async () => {
-  const importer = new Aggregator({ db: { query: async () => ({ rows: [{ id: 1 }, { id: 2 }] }) } });
+  const importer = new Aggregator({ db: { query: async () => ({ rows: [1, 2].map(id => ({ id, city: 'Springfield', country: 'United States', state: 'IL' })) }) } });
   await assert.rejects(() => importer.aggregateCities([{ city_id: 'place:us:il:springfield', city: 'Springfield', country: 'United States', state: 'IL' }]), /Ambiguous legacy city/);
 });
 test('failed localization clears an old location, uncertainty and route together', async t => {
   const { file } = temporary(t, 'link,status\nabcdefghijk,network_error\n');
   const queries = [];
-  const db = { query: async sql => {
+  const db = { query: async (sql, values) => {
     queries.push(sql);
-    return { rows: sql.startsWith('UPDATE') ? [{ id: 1 }] : [{ localized_ok: 0, with_coords: 0, total: 1 }] };
+    if (!sql.startsWith('UPDATE')) return { rows: [{ localized_ok: 0, with_coords: 0, total: 1 }] };
+    assert.deepEqual(JSON.parse(values[0]), [{ link: 'abcdefghijk', localization_status: 'network_error' }]);
+    return { rows: [{ link: 'abcdefghijk', video_name: 'fixture' }] };
   } };
   await importVideoCoordinates({ db, csvPath: file });
-  assert.match(queries[0], /latitude = NULL/);
-  assert.match(queries[0], /localization_confidence = NULL/);
-  assert.match(queries[0], /localization_route = NULL/);
+  for (const column of ['latitude', 'localization_confidence', 'localization_route']) {
+    assert.match(queries[0], new RegExp(`${column} = located\\.${column}`));
+  }
   assert.ok(!queries.some(sql => /^(BEGIN|COMMIT|ROLLBACK)$/.test(sql)));
 });
 test('malformed localization and unknown video rows reject the whole import', async t => {
